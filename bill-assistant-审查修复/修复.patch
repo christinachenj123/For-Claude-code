@@ -1,7 +1,27 @@
 diff --git a/backend/app/api/admin_manage.py b/backend/app/api/admin_manage.py
-index 0c505c3..8591cd9 100644
+index 0c505c3..9bd0f36 100644
 --- a/backend/app/api/admin_manage.py
 +++ b/backend/app/api/admin_manage.py
+@@ -1,7 +1,7 @@
+ """管理后台：识别异常、政策资料、解读话术、模型配置、账号与审计。
+ 
+ 权限：viewer 只读统计与识别异常；policy维护政策与话术（导入/保存直接生效）；admin 全部。
+-后台默认只看脱敏后的结构化结果；排查识别问题时，管理员可填写原因后查看原件，每次查看写审计日志。
++后台默认只看脱敏后的结构化结果；排查识别问题时，后台人员可填写原因后查看原件，每次查看写审计日志。
+ """
+ from __future__ import annotations
+ 
+@@ -95,8 +95,8 @@ def issues(type: str = "failed", days: int = 7, db: Session = Depends(get_db), _
+ 
+ @router.get("/bills/{bill_id}/pages/{page}")
+ def issue_original(bill_id: str, page: int, reason: str = "", db: Session = Depends(get_db),
+-                   user: AdminUser = Depends(admin_only)):
+-    """排查识别问题时查看原件：仅管理员，必须填写原因，每次查看写审计日志。"""
++                   user: AdminUser = Depends(viewer)):
++    """排查识别问题时查看原件：后台人员均可查看（均为内部人员），必须填写原因，每次查看写审计日志。"""
+     from app.modules.upload.service import page_image
+     reason = reason.strip()
+     if len(reason) < 4:
 @@ -712,6 +712,7 @@ ACTION_NAMES = {
      "branch_login_failed": "营业厅登录失败", "branch_service_create": "开始营业厅服务",
      "branch_service_finish": "结束营业厅服务", "branch_bill_replace": "营业厅重新上传账单", "branch_field_correct": "营业厅修正字段",
@@ -47,7 +67,7 @@ index b8c3f61..418fe29 100644
                  expires_at=datetime.now(timezone.utc) + timedelta(days=s.retention_days),
                  extra={"notice_version": notice_version, "notice_version_submitted_at": datetime.now(timezone.utc).isoformat() if notice_version else None})
 diff --git a/backend/app/api/branch.py b/backend/app/api/branch.py
-index 27d0f4b..8c7699a 100644
+index 27d0f4b..e71d684 100644
 --- a/backend/app/api/branch.py
 +++ b/backend/app/api/branch.py
 @@ -147,7 +147,7 @@ def active_service(u: BranchWorker = Depends(worker), db: Session = Depends(get_
@@ -91,9 +111,9 @@ index 27d0f4b..8c7699a 100644
  
  @admin_router.get("/records/{service_id}/pages/{page}")
 -def admin_record_page(service_id: str, page: int, admin=Depends(A.require_role("viewer")), db: Session = Depends(get_db)):
-+def admin_record_page(service_id: str, page: int, reason: str = "", admin=Depends(A.require_role()),
++def admin_record_page(service_id: str, page: int, reason: str = "", admin=Depends(A.require_role("viewer")),
 +                      db: Session = Depends(get_db)):
-+    """后台查看营业厅账单原件：与识别异常原件同一口径，仅管理员，须填写原因，每次查看写审计日志。"""
++    """后台查看营业厅账单原件：可查看服务记录的后台人员均可查看，须填写原因，每次查看写审计日志。"""
 +    reason = reason.strip()
 +    if len(reason) < 4:
 +        raise HTTPException(400, "请填写查看原件的原因（至少 4 个字）")
@@ -308,7 +328,7 @@ index 055009e..324ba04 100644
          from app.models import Job
          job = db.get(Job, job_id)
 diff --git a/backend/tests/test_branch.py b/backend/tests/test_branch.py
-index 7effeeb..d2f7447 100644
+index 7effeeb..7a72c07 100644
 --- a/backend/tests/test_branch.py
 +++ b/backend/tests/test_branch.py
 @@ -76,7 +76,14 @@ def test_branch_service_permissions_and_lifecycle(sample):
@@ -327,16 +347,34 @@ index 7effeeb..d2f7447 100644
      assert policy.get('/api/admin/branch/records/' + sid).status_code == 403
      with session_scope() as db:
          db.get(Bill, details['id']).purged_at = datetime.now(timezone.utc)
-@@ -170,6 +177,9 @@ def test_admin_can_abort_service_when_worker_disabled(sample):
+@@ -170,6 +177,10 @@ def test_admin_can_abort_service_when_worker_disabled(sample):
      sid=staff.post('/api/branch/services',files={'file':('bill.pdf',sample('demo_pdf_text.pdf'),'application/pdf')}, data=CONSENT).json()['id']
      assert admin.patch('/api/admin/branch/workers/'+uid,json={'disabled':True}).status_code==200
      assert viewer.post('/api/admin/branch/records/'+sid+'/abort').status_code==403
-+    # 只读统计可看脱敏详情，但不能查看账单原件（即使填写原因）
++    # 只读统计同为内部人员：可看详情，填写原因后可查看账单原件
 +    assert viewer.get('/api/admin/branch/records/'+sid).status_code==200
-+    assert viewer.get('/api/admin/branch/records/'+sid+'/pages/1',params={'reason':'核对客户反映问题'}).status_code==403
++    assert viewer.get('/api/admin/branch/records/'+sid+'/pages/1').status_code==400
++    assert viewer.get('/api/admin/branch/records/'+sid+'/pages/1',params={'reason':'核对客户反映问题'}).status_code==200
      assert admin.post('/api/admin/branch/records/'+sid+'/abort').status_code==200
      assert admin.get('/api/admin/branch/records/'+sid).json()['service']['status']=='aborted'
      assert admin.post('/api/admin/branch/records/'+sid+'/abort').status_code==409
+diff --git a/backend/tests/test_hardening.py b/backend/tests/test_hardening.py
+index 04d5494..3ea20ba 100644
+--- a/backend/tests/test_hardening.py
++++ b/backend/tests/test_hardening.py
+@@ -305,7 +305,11 @@ def test_feedback_corrections_alerts_and_exports(client, sample):
+     assert corr["corrected_bills"] >= 1 and any(f["key"] == key for f in corr["fields"])
+     boss = admin_client("fb.boss", "admin")
+     assert boss.get(f"/api/admin/bills/{bill['id']}/pages/1").status_code == 400                 # 需填写原因
+-    assert ed.get(f"/api/admin/bills/{bill['id']}/pages/1?reason=排查识别错误").status_code == 403
++    assert ed.get(f"/api/admin/bills/{bill['id']}/pages/1?reason=排查识别错误").status_code == 200   # 后台人员均可查看原件
++    look = admin_client("fb.look", "viewer")
++    assert look.get(f"/api/admin/bills/{bill['id']}/pages/1").status_code == 400
++    assert look.get(f"/api/admin/bills/{bill['id']}/pages/1?reason=排查识别错误").status_code == 200
++    look.close()
+     assert boss.get(f"/api/admin/bills/{bill['id']}/pages/1?reason=排查识别错误").status_code == 200
+     stats = boss.get("/api/admin/stats?days=7").json()
+     assert stats["channels"]["resident"]["bills"] >= 1
 diff --git a/backend/tests/test_security_fixes.py b/backend/tests/test_security_fixes.py
 new file mode 100644
 index 0000000..e71f44c
@@ -501,12 +539,25 @@ index cc0c448..71750c4 100644
  const good=k=>{const f=fields.value[k];return f && f.value!=null && ['confirmed','user_confirmed'].includes(f.state)?f:null}
  const peakValley=computed(()=>good('peak_kwh')&&good('valley_kwh')?[Number(good('peak_kwh').value),Number(good('valley_kwh').value)]:null)
 diff --git a/frontend/src/views/admin/AdminBranchView.vue b/frontend/src/views/admin/AdminBranchView.vue
-index c85f24d..81c6144 100644
+index c85f24d..66568b8 100644
 --- a/frontend/src/views/admin/AdminBranchView.vue
 +++ b/frontend/src/views/admin/AdminBranchView.vue
 @@ -1,4 +1,4 @@
 -<template><div><BranchRecordDetail v-if="record" :data="record" :page-url="adminBranchRecordPage" @back="record=null" /><template v-else> <AdminPageHeader class="mb-6" title="营业厅服务" /><div class="mb-5 flex flex-wrap gap-3"><select v-model.number="days" class="rounded-xl border border-line bg-white px-3 py-2" @change="load(0)"><option :value="7">近 7 天</option><option :value="14">近 14 天</option><option :value="30">近 30 天</option><option :value="90">近 90 天</option></select><input v-model.trim="outlet" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按营业厅名称筛选" @keyup.enter="load(0)" /><input v-model.trim="district" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按区县筛选" @keyup.enter="load(0)" /><input v-model.trim="worker" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按工作人员姓名筛选" @keyup.enter="load(0)" /><button class="staff-outline" @click="load(0)">查询</button><a v-if="!isDemo" :href="adminBranchReportExportUrl(days, outlet, district)" class="staff-outline">导出 CSV</a></div><BranchReport :data="report" :show-staff="true" :can-abort="me?.role === 'admin'" @detail="openRecord" @page="load" @abort="abortId=$event" /><Modal centered :open="!!abortId" title="中止营业厅服务" @close="abortId=''"><p>服务将标记为已中止，工作人员不能继续在该次服务中操作。</p><template #actions><button class="admin-cancel" @click="abortId=''">取消</button><button class="staff-primary" @click="abortService">确认中止</button></template></Modal><BranchWorkers v-if="me?.role === 'admin'" /><p v-if="error" role="alert" class="mt-3 text-sm text-red-700">{{ error }}</p></template></div></template>
-+<template><div><BranchRecordDetail v-if="record" :data="record" :page-url="adminBranchRecordPage" :original-access="me?.role === 'admin' ? 'reason' : 'none'" @back="record=null" /><template v-else> <AdminPageHeader class="mb-6" title="营业厅服务" /><div class="mb-5 flex flex-wrap gap-3"><select v-model.number="days" class="rounded-xl border border-line bg-white px-3 py-2" @change="load(0)"><option :value="7">近 7 天</option><option :value="14">近 14 天</option><option :value="30">近 30 天</option><option :value="90">近 90 天</option></select><input v-model.trim="outlet" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按营业厅名称筛选" @keyup.enter="load(0)" /><input v-model.trim="district" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按区县筛选" @keyup.enter="load(0)" /><input v-model.trim="worker" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按工作人员姓名筛选" @keyup.enter="load(0)" /><button class="staff-outline" @click="load(0)">查询</button><a v-if="!isDemo" :href="adminBranchReportExportUrl(days, outlet, district)" class="staff-outline">导出 CSV</a></div><BranchReport :data="report" :show-staff="true" :can-abort="me?.role === 'admin'" @detail="openRecord" @page="load" @abort="abortId=$event" /><Modal centered :open="!!abortId" title="中止营业厅服务" @close="abortId=''"><p>服务将标记为已中止，工作人员不能继续在该次服务中操作。</p><template #actions><button class="admin-cancel" @click="abortId=''">取消</button><button class="staff-primary" @click="abortService">确认中止</button></template></Modal><BranchWorkers v-if="me?.role === 'admin'" /><p v-if="error" role="alert" class="mt-3 text-sm text-red-700">{{ error }}</p></template></div></template>
++<template><div><BranchRecordDetail v-if="record" :data="record" :page-url="adminBranchRecordPage" :original-access="'reason'" @back="record=null" /><template v-else> <AdminPageHeader class="mb-6" title="营业厅服务" /><div class="mb-5 flex flex-wrap gap-3"><select v-model.number="days" class="rounded-xl border border-line bg-white px-3 py-2" @change="load(0)"><option :value="7">近 7 天</option><option :value="14">近 14 天</option><option :value="30">近 30 天</option><option :value="90">近 90 天</option></select><input v-model.trim="outlet" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按营业厅名称筛选" @keyup.enter="load(0)" /><input v-model.trim="district" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按区县筛选" @keyup.enter="load(0)" /><input v-model.trim="worker" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按工作人员姓名筛选" @keyup.enter="load(0)" /><button class="staff-outline" @click="load(0)">查询</button><a v-if="!isDemo" :href="adminBranchReportExportUrl(days, outlet, district)" class="staff-outline">导出 CSV</a></div><BranchReport :data="report" :show-staff="true" :can-abort="me?.role === 'admin'" @detail="openRecord" @page="load" @abort="abortId=$event" /><Modal centered :open="!!abortId" title="中止营业厅服务" @close="abortId=''"><p>服务将标记为已中止，工作人员不能继续在该次服务中操作。</p><template #actions><button class="admin-cancel" @click="abortId=''">取消</button><button class="staff-primary" @click="abortService">确认中止</button></template></Modal><BranchWorkers v-if="me?.role === 'admin'" /><p v-if="error" role="alert" class="mt-3 text-sm text-red-700">{{ error }}</p></template></div></template>
  <script setup>
  import AdminPageHeader from '../../components/AdminPageHeader.vue'
  import { inject, onMounted, ref } from 'vue'
+diff --git a/frontend/src/views/admin/AdminIssuesView.vue b/frontend/src/views/admin/AdminIssuesView.vue
+index 4769575..66d5ac6 100644
+--- a/frontend/src/views/admin/AdminIssuesView.vue
++++ b/frontend/src/views/admin/AdminIssuesView.vue
+@@ -76,7 +76,7 @@
+             <span v-if="r.process_ms">耗时 {{ (r.process_ms / 1000).toFixed(1) }} 秒</span>
+             <span v-if="r.city">地区 {{ r.city }}</span>
+             <span v-if="r.channel === 'branch'">营业厅</span>
+-            <button v-if="isAdmin && r.has_original && r.bill_id" class="ml-auto text-grid underline" @click="openOriginal(r)">查看原件</button>
++            <button v-if="r.has_original && r.bill_id" class="ml-auto text-grid underline" @click="openOriginal(r)">查看原件</button>
+           </div>
+           <p v-if="r.error" class="mt-1.5">{{ r.error }}</p>
+           <p v-if="type === 'failed'" class="mt-1 text-sm text-muted">阶段 {{ r.phase || 'reading' }} · 版本 {{ r.version || '演示' }} · {{ r.resolved ? '已恢复：' + (r.resolution || '重新识别成功') : '尚未恢复' }}<template v-if="r.resolved_at"> · {{ when(r.resolved_at) }}</template></p>
