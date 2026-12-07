@@ -1,0 +1,512 @@
+diff --git a/backend/app/api/admin_manage.py b/backend/app/api/admin_manage.py
+index 0c505c3..8591cd9 100644
+--- a/backend/app/api/admin_manage.py
++++ b/backend/app/api/admin_manage.py
+@@ -712,6 +712,7 @@ ACTION_NAMES = {
+     "branch_login_failed": "营业厅登录失败", "branch_service_create": "开始营业厅服务",
+     "branch_service_finish": "结束营业厅服务", "branch_bill_replace": "营业厅重新上传账单", "branch_field_correct": "营业厅修正字段",
+     "branch_record_view": "查看服务记录", "branch_record_original_view": "查看服务原件",
++    "branch_record_admin_view": "后台查看服务记录", "branch_record_admin_original_view": "后台查看服务原件",
+     "branch_worker_create": "新建营业厅人员", "branch_worker_update": "修改营业厅人员",
+     "branch_worker_password_reset": "重置营业厅人员密码", "branch_service_admin_abort": "中止营业厅服务",
+ }
+diff --git a/backend/app/api/bills.py b/backend/app/api/bills.py
+index b8c3f61..418fe29 100644
+--- a/backend/app/api/bills.py
++++ b/backend/app/api/bills.py
+@@ -115,18 +115,19 @@ def accepted_notice_versions(db: Session) -> set[str]:
+     return set(get_settings().notice_legacy_versions) | notice_versions(db)
+ 
+ 
+-async def read_files(files: list[UploadFile] | None, file: UploadFile | None) -> list[bytes]:
++def read_files(files: list[UploadFile] | None, file: UploadFile | None) -> list[bytes]:
++    """同步读取上传内容。调用方为普通 def 路由，由 FastAPI 放到线程池执行，不阻塞事件循环。"""
+     s = get_settings()
+     items = [f for f in (files or []) if f is not None] or ([file] if file is not None else [])
+     if not items:
+         raise HTTPException(400, "请选择账单文件")
+     if len(items) > s.max_upload_files:
+         raise HTTPException(400, f"一份账单最多上传 {s.max_upload_files} 张图片")
+-    return [await f.read(s.max_upload_mb * 1024 * 1024 + 1) for f in items]
++    return [f.file.read(s.max_upload_mb * 1024 * 1024 + 1) for f in items]
+ 
+ 
+ @router.post("")
+-async def upload_bill(file: UploadFile | None = File(default=None), files: list[UploadFile] | None = File(default=None),
++def upload_bill(file: UploadFile | None = File(default=None), files: list[UploadFile] | None = File(default=None),
+                       notice_version: str | None = Form(default=None), user: User = Depends(current_user),
+                       db: Session = Depends(get_db)):
+     s = get_settings()
+@@ -136,7 +137,7 @@ async def upload_bill(file: UploadFile | None = File(default=None), files: list[
+     n = db.scalar(select(func.count()).select_from(Bill).where(Bill.user_id == user.id, Bill.created_at >= since))
+     if n >= s.uploads_per_session_per_day:
+         raise HTTPException(429, "今天上传次数较多，请明天再试")
+-    data = await read_files(files, file)
++    data = read_files(files, file)
+     bill = Bill(user_id=user.id, file_kind="image", channel="resident",
+                 expires_at=datetime.now(timezone.utc) + timedelta(days=s.retention_days),
+                 extra={"notice_version": notice_version, "notice_version_submitted_at": datetime.now(timezone.utc).isoformat() if notice_version else None})
+diff --git a/backend/app/api/branch.py b/backend/app/api/branch.py
+index 27d0f4b..8c7699a 100644
+--- a/backend/app/api/branch.py
++++ b/backend/app/api/branch.py
+@@ -147,7 +147,7 @@ def active_service(u: BranchWorker = Depends(worker), db: Session = Depends(get_
+ 
+ 
+ @router.post("/services")
+-async def create_service(file: UploadFile | None = File(default=None), files: list[UploadFile] | None = File(default=None),
++def create_service(file: UploadFile | None = File(default=None), files: list[UploadFile] | None = File(default=None),
+                          consent_method: str = Form(default=""), consent_confirmed: bool = Form(default=False),
+                          u: BranchWorker = Depends(worker), db: Session = Depends(get_db)):
+     if consent_method not in CONSENT_METHODS or not consent_confirmed:
+@@ -158,7 +158,7 @@ async def create_service(file: UploadFile | None = File(default=None), files: li
+     if existing:
+         raise HTTPException(409, "请先完成当前服务")
+     settings = get_settings()
+-    data = await read_files(files, file)
++    data = read_files(files, file)
+     bill = Bill(user_id=None, file_kind="image", channel="branch", extra={"channel": "branch"},
+                 expires_at=datetime.now(timezone.utc) + timedelta(days=settings.retention_days))
+     db.add(bill)
+@@ -181,7 +181,7 @@ async def create_service(file: UploadFile | None = File(default=None), files: li
+ 
+ 
+ @router.post("/services/{service_id}/bill")
+-async def replace_bill(service_id: str, file: UploadFile | None = File(default=None),
++def replace_bill(service_id: str, file: UploadFile | None = File(default=None),
+                        files: list[UploadFile] | None = File(default=None),
+                        u: BranchWorker = Depends(worker), db: Session = Depends(get_db)):
+     service = db.scalar(select(BranchService).where(
+@@ -193,7 +193,7 @@ async def replace_bill(service_id: str, file: UploadFile | None = File(default=N
+     previous = db.get(Bill, service.bill_id) if service.bill_id else None
+     if previous and previous.stage in ("queued", "processing"):
+         raise HTTPException(409, "当前账单仍在识别，请稍后重新上传")
+-    data = await read_files(files, file)
++    data = read_files(files, file)
+     settings = get_settings()
+     bill = Bill(user_id=None, file_kind="image", channel="branch",
+                 extra={"channel": "branch", "replaces_bill_id": service.bill_id},
+@@ -503,12 +503,18 @@ def admin_record(service_id: str, admin=Depends(A.require_role("viewer")), db: S
+ 
+ 
+ @admin_router.get("/records/{service_id}/pages/{page}")
+-def admin_record_page(service_id: str, page: int, admin=Depends(A.require_role("viewer")), db: Session = Depends(get_db)):
++def admin_record_page(service_id: str, page: int, reason: str = "", admin=Depends(A.require_role()),
++                      db: Session = Depends(get_db)):
++    """后台查看营业厅账单原件：与识别异常原件同一口径，仅管理员，须填写原因，每次查看写审计日志。"""
++    reason = reason.strip()
++    if len(reason) < 4:
++        raise HTTPException(400, "请填写查看原件的原因（至少 4 个字）")
+     service = db.get(BranchService, service_id)
+     if not service:
+         raise HTTPException(404, "服务记录不存在")
+-    A.audit(db, admin.username, "branch_record_admin_original_view", service.id, {"page": page})
+-    return record_page(db, service, page)
++    response = record_page(db, service, page)
++    A.audit(db, admin.username, "branch_record_admin_original_view", service.id, {"page": page, "reason": reason[:200]})
++    return response
+ 
+ 
+ @admin_router.post("/records/{service_id}/abort")
+diff --git a/backend/app/core/config.py b/backend/app/core/config.py
+index 2ccc188..f9dddb5 100644
+--- a/backend/app/core/config.py
++++ b/backend/app/core/config.py
+@@ -41,6 +41,11 @@ class Settings(BaseSettings):
+     ocr_engine: str = "auto"                           # auto / paddle / tesseract / none
+     min_confidence: float = 0.80                       # 低于该置信度的字段标“待核对”
+     render_dpi: int = 200
++    # 页面渲染与图片解码的像素上限，防止超大页面尺寸 / 超大分辨率图片耗尽内存
++    max_render_pixels: int = 16_000_000                # 单页渲染后最多像素（约 4000×4000）
++    max_render_side: int = 6000                        # 单页渲染后最长边（像素）
++    min_render_dpi: int = 72                           # 为满足上限而降到该 DPI 以下时拒绝（页面尺寸异常）
++    max_image_pixels: int = 40_000_000                 # 上传图片解码前的像素上限
+ 
+     # 任务
+     inline_jobs: bool = False                          # 测试时同步执行
+diff --git a/backend/app/modules/jobs/queue.py b/backend/app/modules/jobs/queue.py
+index e6ba0bf..deb4ab6 100644
+--- a/backend/app/modules/jobs/queue.py
++++ b/backend/app/modules/jobs/queue.py
+@@ -48,11 +48,47 @@ def finish(db: Session, job: Job, error: str | None = None) -> None:
+         job.status, job.error = "failed", error[:2000]
+ 
+ 
++STALE_ERROR = "任务超时或处理进程中断"
++STALE_BILL_ERROR = "识别失败，请重新上传"
++
++
++def touch(job_id: int) -> None:
++    """运行中任务的心跳：刷新 locked_at，避免仍在处理的长任务被当作超时重新排队。"""
++    from app.core.db import session_scope
++    with session_scope() as db:
++        db.execute(update(Job).where(Job.id == job_id, Job.status == "running")
++                   .values(locked_at=datetime.now(timezone.utc)))
++
++
+ def requeue_stale(db: Session) -> int:
+-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=get_settings().job_stale_minutes)
+-    r = db.execute(update(Job).where(Job.status == "running", Job.locked_at < cutoff)
+-                   .values(status="queued", locked_at=None))
+-    return r.rowcount or 0
++    """心跳超时的任务（worker 崩溃、被 OOM 杀掉等）：未到最大次数的重新排队，已到的标为失败。
++
++    认领时已累加 attempts，因此每次崩溃都计一次；反复让 worker 崩溃的任务最多执行 job_max_attempts 次，
++    不会无限循环。返回重新排队的任务数。"""
++    s = get_settings()
++    now = datetime.now(timezone.utc)
++    cutoff = now - timedelta(minutes=s.job_stale_minutes)
++    q = select(Job).where(Job.status == "running", Job.locked_at < cutoff)
++    if db.get_bind().dialect.name == "postgresql":
++        q = q.with_for_update(skip_locked=True)
++    requeued = 0
++    for job in db.scalars(q).all():
++        job.locked_at = None
++        if job.attempts < s.job_max_attempts:
++            job.status, job.run_after = "queued", now
++            requeued += 1
++            continue
++        job.status, job.error = "failed", STALE_ERROR
++        bill_id = (job.payload or {}).get("bill_id")
++        if job.kind == "process_bill" and bill_id:
++            from app.models import Bill
++            bill = db.get(Bill, bill_id)
++            if bill is not None and bill.stage in ("queued", "processing"):
++                bill.stage, bill.error = "failed", STALE_BILL_ERROR
++    db.flush()
++    return requeued
++
++
+ 
+ 
+ def queue_position(db: Session, kind: str, bill_id: str) -> int | None:
+@@ -69,7 +105,7 @@ def set_progress(job_id: int, step: str) -> None:
+     """在独立事务里写进度，处理中的长事务不影响前端看到进度。"""
+     from app.core.db import session_scope
+     with session_scope() as db:
+-        db.execute(update(Job).where(Job.id == job_id).values(progress=step))
++        db.execute(update(Job).where(Job.id == job_id).values(progress=step, locked_at=datetime.now(timezone.utc)))
+ 
+ 
+ def progress_of(db: Session, bill_id: str) -> str | None:
+diff --git a/backend/app/modules/upload/service.py b/backend/app/modules/upload/service.py
+index 45b91d1..9e3d590 100644
+--- a/backend/app/modules/upload/service.py
++++ b/backend/app/modules/upload/service.py
+@@ -33,13 +33,34 @@ def bill_dir(bill_id: str) -> Path:
+     return get_settings().storage_dir / bill_id
+ 
+ 
++def render_zoom(width_pt: float, height_pt: float) -> float:
++    """按像素上限计算 PDF 页面的缩放倍数（1.0 = 72 DPI）。
++
++    不信任 PDF 声明的页面尺寸：超大页面按上限降低 DPI，降到 min_render_dpi 以下视为异常文件拒绝。"""
++    s = get_settings()
++    if not (width_pt > 0 and height_pt > 0):
++        raise UploadRejected("PDF 页面尺寸异常，请导出标准尺寸的账单")
++    dpi = float(s.render_dpi)
++    dpi = min(dpi, s.max_render_side * 72 / max(width_pt, height_pt))
++    dpi = min(dpi, (s.max_render_pixels / (width_pt * height_pt)) ** 0.5 * 72)
++    if dpi < s.min_render_dpi:
++        raise UploadRejected("PDF 页面尺寸过大，请导出标准尺寸的账单")
++    return dpi / 72
++
++
+ def _render_image(src: Path, target: Path) -> None:
++    s = get_settings()
+     try:
+         with Image.open(src) as im:
++            # Image.open 只读文件头；在解码像素前按尺寸拒绝超大图片
++            if im.width * im.height > s.max_image_pixels:
++                raise UploadRejected("图片分辨率过大，请压缩后重新上传")
+             im = ImageOps.exif_transpose(im)     # 手机照片按拍摄方向转正
+             im = im.convert("RGB")
+             im.thumbnail((2400, 2400))
+             im.save(target)
++    except UploadRejected:
++        raise
+     except Exception as e:
+         raise UploadRejected("图片无法读取，请重新拍摄或截图") from e
+ 
+@@ -76,9 +97,12 @@ def save_upload(bill_id: str, data: bytes | list[bytes]) -> tuple[str, int]:
+                     raise UploadRejected("PDF 有密码保护，请导出无密码版本")
+                 if doc.page_count > s.max_pdf_pages:
+                     raise UploadRejected(f"PDF 不能超过 {s.max_pdf_pages} 页")
++                # 先检查全部页面尺寸，再逐页渲染，避免异常页面占用内存
++                zooms = [render_zoom(page.rect.width, page.rect.height) for page in doc]
+                 for i, page in enumerate(doc):
+-                    pix = page.get_pixmap(dpi=s.render_dpi)
++                    pix = page.get_pixmap(matrix=pymupdf.Matrix(zooms[i], zooms[i]))
+                     pix.save(d / f"page-{i + 1}.png")
++                    pix = None
+                 pages = doc.page_count
+             get_storage().push(bill_id)
+             return "pdf", pages
+@@ -91,7 +115,7 @@ def save_upload(bill_id: str, data: bytes | list[bytes]) -> tuple[str, int]:
+             _render_image(src, d / f"page-{i}.png")
+         get_storage().push(bill_id)
+         return "image", len(parts)
+-    except UploadRejected:
++    except Exception:
+         shutil.rmtree(d, ignore_errors=True)
+         raise
+ 
+diff --git a/backend/app/pipeline.py b/backend/app/pipeline.py
+index 399c0c5..f745311 100644
+--- a/backend/app/pipeline.py
++++ b/backend/app/pipeline.py
+@@ -152,7 +152,9 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
+         if area["scope"] == "outside" and any("江苏" in t for t in header):
+             area = {"scope": "unknown", "city": None}
+     if area["scope"] == "outside":
+-        bill.status, bill.stage, bill.extra = "out_of_area", "done", {"area": area}
++        # 合并写入：保留告知版本、渠道、换件关系、人工确认类别等既有留痕
++        bill.status, bill.stage = "out_of_area", "done"
++        bill.extra = {**(bill.extra or {}), "area": area}
+         bill.first_reading = first_reading.build("out_of_area", {}, area=area)
+         bill.process_ms = int((time.monotonic() - started) * 1000)
+         return
+diff --git a/backend/app/worker/main.py b/backend/app/worker/main.py
+index 055009e..324ba04 100644
+--- a/backend/app/worker/main.py
++++ b/backend/app/worker/main.py
+@@ -30,6 +30,16 @@ HANDLERS = {
+ }
+ 
+ 
++def _heartbeat(job_id: int, done: threading.Event) -> None:
++    """任务执行期间定期刷新 locked_at；进程崩溃后心跳停止，任务才会被判定超时。"""
++    interval = max(5.0, get_settings().job_stale_minutes * 60 / 4)
++    while not done.wait(interval):
++        try:
++            queue.touch(job_id)
++        except Exception:  # 数据库短暂不可用：下一轮再试
++            log.warning("job heartbeat failed", extra={"job_id": job_id})
++
++
+ def run_one() -> bool:
+     with session_scope() as db:
+         job = queue.claim(db)
+@@ -38,6 +48,9 @@ def run_one() -> bool:
+         job_id, kind, payload = job.id, job.kind, dict(job.payload)
+     error = None
+     error_code = None
++    done = threading.Event()
++    beat = threading.Thread(target=_heartbeat, args=(job_id, done), daemon=True)
++    beat.start()
+     try:
+         with session_scope() as db:
+             HANDLERS[kind](db, payload, job_id)
+@@ -50,6 +63,9 @@ def run_one() -> bool:
+         log.exception("job failed", extra={"job_id": job_id})
+         error_code = type(e).__name__
+         error = "识别任务失败：" + error_code
++    finally:
++        done.set()
++        beat.join(timeout=5)
+     with session_scope() as db:
+         from app.models import Job
+         job = db.get(Job, job_id)
+diff --git a/backend/tests/test_branch.py b/backend/tests/test_branch.py
+index 7effeeb..d2f7447 100644
+--- a/backend/tests/test_branch.py
++++ b/backend/tests/test_branch.py
+@@ -76,7 +76,14 @@ def test_branch_service_permissions_and_lifecycle(sample):
+     assert staff.get('/api/branch/records/' + sid + '/pages/1').status_code == 200
+     assert other.get('/api/branch/records/' + sid + '/pages/1').status_code == 404
+     assert admin.get('/api/admin/branch/records/' + sid).json()['bill']['id'] == details['id']
+-    assert admin.get('/api/admin/branch/records/' + sid + '/pages/1').status_code == 200
++    # 后台查看营业厅原件：与识别异常原件同一口径，仅管理员且须填写原因
++    assert admin.get('/api/admin/branch/records/' + sid + '/pages/1').status_code == 400
++    assert admin.get('/api/admin/branch/records/' + sid + '/pages/1', params={'reason': '核对客户反映问题'}).status_code == 200
++    with session_scope() as db:
++        from app.models import AuditLog
++        row = db.scalars(select(AuditLog).where(AuditLog.action == 'branch_record_admin_original_view',
++                                                AuditLog.target == sid).order_by(AuditLog.id.desc())).first()
++        assert row.detail['reason'] == '核对客户反映问题'
+     assert policy.get('/api/admin/branch/records/' + sid).status_code == 403
+     with session_scope() as db:
+         db.get(Bill, details['id']).purged_at = datetime.now(timezone.utc)
+@@ -170,6 +177,9 @@ def test_admin_can_abort_service_when_worker_disabled(sample):
+     sid=staff.post('/api/branch/services',files={'file':('bill.pdf',sample('demo_pdf_text.pdf'),'application/pdf')}, data=CONSENT).json()['id']
+     assert admin.patch('/api/admin/branch/workers/'+uid,json={'disabled':True}).status_code==200
+     assert viewer.post('/api/admin/branch/records/'+sid+'/abort').status_code==403
++    # 只读统计可看脱敏详情，但不能查看账单原件（即使填写原因）
++    assert viewer.get('/api/admin/branch/records/'+sid).status_code==200
++    assert viewer.get('/api/admin/branch/records/'+sid+'/pages/1',params={'reason':'核对客户反映问题'}).status_code==403
+     assert admin.post('/api/admin/branch/records/'+sid+'/abort').status_code==200
+     assert admin.get('/api/admin/branch/records/'+sid).json()['service']['status']=='aborted'
+     assert admin.post('/api/admin/branch/records/'+sid+'/abort').status_code==409
+diff --git a/backend/tests/test_security_fixes.py b/backend/tests/test_security_fixes.py
+new file mode 100644
+index 0000000..e71f44c
+--- /dev/null
++++ b/backend/tests/test_security_fixes.py
+@@ -0,0 +1,106 @@
++"""审查修复的回归测试：超大页面渲染、省外账单留痕、超时任务次数上限、后台查看营业厅原件权限。"""
++from datetime import datetime, timedelta, timezone
++
++import pymupdf
++import pytest
++from PIL import Image
++
++from app.core.config import get_settings
++from app.core.db import session_scope
++from app.models import Bill, Job
++from app.modules.jobs import queue
++from app.modules.upload.service import UploadRejected, render_zoom
++from tests.test_docimport import _bill_pdf
++
++
++# ---------- 1. 渲染像素上限 ----------
++
++def test_render_zoom_keeps_normal_pages_and_caps_huge_ones():
++    s = get_settings()
++    assert render_zoom(595, 842) == pytest.approx(s.render_dpi / 72)            # A4 按原 DPI
++    w, h = 595 * 4, 842 * 4                                                     # 大幅面：降 DPI 到像素上限内
++    zoom = render_zoom(w, h)
++    assert zoom < s.render_dpi / 72
++    assert w * zoom * h * zoom <= s.max_render_pixels * 1.001
++    assert 4000 * render_zoom(600, 4000) <= s.max_render_side + 1               # 细长页面：最长边受限
++    with pytest.raises(UploadRejected):
++        render_zoom(14400, 14400)                                               # 超大页面直接拒绝
++    with pytest.raises(UploadRejected):
++        render_zoom(0, 842)
++
++
++def _huge_page_pdf() -> bytes:
++    doc = pymupdf.open()
++    doc.new_page(width=14400, height=14400)
++    return doc.tobytes()
++
++
++def test_huge_pdf_page_is_rejected_without_rendering(client):
++    r = client.post("/api/bills", files={"file": ("big.pdf", _huge_page_pdf(), "application/pdf")})
++    assert r.status_code == 400 and "尺寸" in r.json()["detail"]
++
++
++def test_huge_image_is_rejected_before_decoding(client, monkeypatch, tmp_path):
++    monkeypatch.setattr(get_settings(), "max_image_pixels", 10_000)
++    path = tmp_path / "big.png"
++    Image.new("RGB", (200, 200), "white").save(path)
++    r = client.post("/api/bills", files={"file": ("big.png", path.read_bytes(), "image/png")})
++    assert r.status_code == 400 and "分辨率" in r.json()["detail"]
++
++
++# ---------- 2. 省外账单保留既有留痕 ----------
++
++def test_out_of_area_keeps_notice_version(client):
++    pdf = _bill_pdf("国网浙江省电力有限公司杭州供电公司 居民电费通知单", "杭州市西湖区某路1号")
++    r = client.post("/api/bills", data={"notice_version": "2026-11-18"},
++                    files={"file": ("a.pdf", pdf, "application/pdf")})
++    assert r.status_code == 200, r.text
++    with session_scope() as db:
++        bill = db.get(Bill, r.json()["id"])
++        assert bill.status == "out_of_area"
++        assert bill.extra["notice_version"] == "2026-11-18"
++        assert bill.extra["notice_version_submitted_at"]
++        assert bill.extra["area"]["scope"] == "outside"
++
++
++# ---------- 3. 超时任务的次数上限与心跳 ----------
++
++def _stale_running_job(db, attempts, bill_id=None):
++    job = queue.enqueue(db, "process_bill" if bill_id else "noop", {"bill_id": bill_id or "x"})
++    job.status, job.attempts = "running", attempts
++    job.locked_at = datetime.now(timezone.utc) - timedelta(hours=1)
++    db.flush()
++    return job.id
++
++
++def test_stale_job_at_max_attempts_fails_instead_of_looping():
++    s = get_settings()
++    with session_scope() as db:
++        db.query(Job).delete()
++        bill = Bill(user_id=None, file_kind="pdf", channel="branch", stage="processing",
++                    expires_at=datetime.now(timezone.utc) + timedelta(days=1))
++        db.add(bill)
++        db.flush()
++        bill_id = bill.id
++        retry_id = _stale_running_job(db, 1)
++        dead_id = _stale_running_job(db, s.job_max_attempts, bill_id)
++    with session_scope() as db:
++        assert queue.requeue_stale(db) == 1
++    with session_scope() as db:
++        assert db.get(Job, retry_id).status == "queued"
++        dead = db.get(Job, dead_id)
++        assert dead.status == "failed" and dead.error == queue.STALE_ERROR
++        bill = db.get(Bill, bill_id)
++        assert bill.stage == "failed" and bill.error == queue.STALE_BILL_ERROR
++        db.query(Job).delete()
++
++
++def test_heartbeat_keeps_long_running_job_from_going_stale():
++    with session_scope() as db:
++        db.query(Job).delete()
++        job_id = _stale_running_job(db, 1)
++    queue.touch(job_id)
++    with session_scope() as db:
++        assert queue.requeue_stale(db) == 0
++        assert db.get(Job, job_id).status == "running"
++        db.query(Job).delete()
+diff --git a/frontend/src/api.real.js b/frontend/src/api.real.js
+index 874c49f..e67080b 100644
+--- a/frontend/src/api.real.js
++++ b/frontend/src/api.real.js
+@@ -179,7 +179,7 @@ export const branchUpdateProfile = (displayName) => request('PATCH', '/api/branc
+ export const branchRecord = (id) => request('GET', `/api/branch/records/${id}`)
+ export const branchRecordPage = (id, page) => `/api/branch/records/${id}/pages/${page}`
+ export const adminBranchRecord = (id) => request('GET', `/api/admin/branch/records/${id}`)
+-export const adminBranchRecordPage = (id, page) => `/api/admin/branch/records/${id}/pages/${page}`
++export const adminBranchRecordPage = (id, page, reason = '') => `/api/admin/branch/records/${id}/pages/${page}?reason=${encodeURIComponent(reason)}`
+ 
+ export const adminPatchBranchWorker = (id, body) => request('PATCH', `/api/admin/branch/workers/${id}`, body)
+ export const adminResetBranchPassword = (id, password) => request('POST', `/api/admin/branch/workers/${id}/reset-password`, { password })
+diff --git a/frontend/src/components/BranchRecordDetail.vue b/frontend/src/components/BranchRecordDetail.vue
+index cc0c448..71750c4 100644
+--- a/frontend/src/components/BranchRecordDetail.vue
++++ b/frontend/src/components/BranchRecordDetail.vue
+@@ -15,10 +15,14 @@
+   <p v-if="!bill" class="resident-card">账单记录不存在或已被删除。</p>
+   <div v-else-if="bill.stage !== 'done'" class="resident-card"><p>账单{{ bill.stage === 'failed' ? '识别失败' : '仍在处理或已中止' }}。</p><p v-if="bill.error" class="mt-2 text-muted">{{ bill.error }}</p></div>
+   <div v-else class="bill-layout"><div class="bill-reading">
+-    <section class="bill-overview"><div class="bill-overview-meta"><span>账期 {{ good('period')?.value || '待核对' }}</span><span>户名 {{ fields.account_name?.value || '—' }} · 户号 {{ fields.account_no?.value || '—' }}</span></div><div class="bill-overview-due"><p>{{ feeKey === 'energy_fee' ? '本期电费（元）' : '账单应缴（元）' }}</p><div><b>{{ good(feeKey)?.value || '待核对' }}</b><span v-if="good(feeKey)">元</span></div></div><div class="bill-metrics"><div><p>本期电量</p><b>{{ good('total_kwh')?.value || '待核对' }}</b><span v-if="good('total_kwh')"> 度</span></div><div><p>平均电价</p><b>{{ avgPrice || '待核对' }}</b><span v-if="avgPrice"> 元/度</span></div></div><DayNightBar v-if="peakValley" :peak="peakValley[0]" :valley="peakValley[1]" :total="Number(good('total_kwh')?.value || 0)" /><div class="bill-overview-note"><p>缴费状态未查询，金额不代表实时欠费</p></div><div class="bill-overview-actions"><button v-if="!bill.purged" @click="locate()"><Maximize :size="16" />查看账单原件</button><span v-else>原件已按留存期限删除</span></div></section>
++    <section class="bill-overview"><div class="bill-overview-meta"><span>账期 {{ good('period')?.value || '待核对' }}</span><span>户名 {{ fields.account_name?.value || '—' }} · 户号 {{ fields.account_no?.value || '—' }}</span></div><div class="bill-overview-due"><p>{{ feeKey === 'energy_fee' ? '本期电费（元）' : '账单应缴（元）' }}</p><div><b>{{ good(feeKey)?.value || '待核对' }}</b><span v-if="good(feeKey)">元</span></div></div><div class="bill-metrics"><div><p>本期电量</p><b>{{ good('total_kwh')?.value || '待核对' }}</b><span v-if="good('total_kwh')"> 度</span></div><div><p>平均电价</p><b>{{ avgPrice || '待核对' }}</b><span v-if="avgPrice"> 元/度</span></div></div><DayNightBar v-if="peakValley" :peak="peakValley[0]" :valley="peakValley[1]" :total="Number(good('total_kwh')?.value || 0)" /><div class="bill-overview-note"><p>缴费状态未查询，金额不代表实时欠费</p></div><div class="bill-overview-actions"><span v-if="bill.purged">原件已按留存期限删除</span><span v-else-if="originalAccess === 'none'">账单原件仅管理员可查看</span><button v-else @click="locate()"><Maximize :size="16" />查看账单原件</button></div></section>
+     <FeeBreakdown :fields="fields" :notes="calcNotes" :segments="bill.first_reading?.presentation?.segments || []" :show-hint="true" @focus="locate" />
+   </div><section class="resident-chat bill-chat"><header class="chat-heading"><span class="chat-brand"><Zap :size="18" /></span><div><h2>账单解读与对话记录</h2><p>此处为历史记录，只读查看</p></div></header><div class="chat-messages"><div class="chat-message chat-message-bot"><span class="chat-avatar"><Zap :size="16" /></span><div class="chat-message-body"><p class="chat-intro-label">首次解读</p><div class="chat-bubble"><p>{{ bill.first_reading?.summary || bill.first_reading?.status_text || '暂无解读结果' }}</p><ul class="mt-3 space-y-2"><li v-for="item in bill.first_reading?.presentation?.details || []" :key="item.label">· <b>{{ item.label }}：</b>{{ item.text }}</li></ul></div></div></div><div v-for="m in bill.messages || []" :key="m.id" class="chat-message" :class="m.role === 'user' ? 'chat-message-user' : 'chat-message-bot'"><span v-if="m.role==='assistant'" class="chat-avatar"><Zap :size="16" /></span><div class="chat-message-body"><p class="chat-bubble">{{ m.content }}</p></div></div><p v-if="!bill.messages?.length" class="text-sm text-muted">本次服务暂无追问记录。</p></div></section></div>
+-  <Modal centered :open="original" title="账单原件" @close="original=false"><BillImage :bill-id="data.service.id" :page-count="bill?.page_count" :page-source="pageUrl" :highlight="highlight" :purged="bill?.purged" /></Modal>
++  <Modal centered :open="original" title="账单原件" @close="closeOriginal">
++    <div v-if="needsReason && !reasonConfirmed"><p class="text-sm text-muted">查看原件会记录查看人与原因。</p><label class="mt-3 block text-sm font-medium">查看原因<input v-model.trim="reason" maxlength="200" placeholder="如：核对客户反映的电量识别问题" class="mt-1 block w-full rounded-xl border border-line px-3 py-2" /></label></div>
++    <BillImage v-else :bill-id="data.service.id" :page-count="bill?.page_count" :page-source="pageSource" :highlight="highlight" :purged="bill?.purged" />
++    <template v-if="needsReason && !reasonConfirmed" #actions><button class="admin-cancel" @click="closeOriginal">取消</button><button class="rounded-xl bg-ink px-4 py-2 text-white disabled:opacity-40" :disabled="reason.length < 4" @click="reasonConfirmed = true">确认查看</button></template>
++  </Modal>
+ </div>
+ </template>
+ <script setup>
+@@ -30,10 +34,14 @@ import DayNightBar from './DayNightBar.vue'
+ import { feeBasisKey } from '../feeBasis'
+ import Modal from './Modal.vue'
+ import ServiceStatusBadge from './ServiceStatusBadge.vue'
+-const props=defineProps({data:{type:Object,required:true},pageUrl:{type:Function,required:true}})
++// originalAccess：direct 直接查看（营业厅本人及负责人）；reason 须填写查看原因（后台管理员）；none 不可查看原件
++const props=defineProps({data:{type:Object,required:true},pageUrl:{type:Function,required:true},originalAccess:{type:String,default:'direct'}})
+ defineEmits(['back'])
+ const original=ref(false),highlight=ref(null),bill=computed(()=>props.data.bill),fields=computed(()=>Object.fromEntries((bill.value?.fields || []).map(f=>[f.key,f])))
+-function locate(key){const f=key && fields.value[key];highlight.value=f?.bbox?{page:f.page || 1,bbox:f.bbox,key:key+Date.now()}:null;original.value=true}
++const reason=ref(''),reasonConfirmed=ref(false),needsReason=computed(()=>props.originalAccess==='reason')
++const pageSource=(id,page)=>needsReason.value?props.pageUrl(id,page,reason.value):props.pageUrl(id,page)
++function closeOriginal(){original.value=false;reasonConfirmed.value=false;reason.value=''}
++function locate(key){if(props.originalAccess==='none')return;const f=key && fields.value[key];highlight.value=f?.bbox?{page:f.page || 1,bbox:f.bbox,key:key+Date.now()}:null;original.value=true}
+ const feeKey=computed(()=>feeBasisKey(fields.value, bill.value?.first_reading?.hero || {}))
+ const good=k=>{const f=fields.value[k];return f && f.value!=null && ['confirmed','user_confirmed'].includes(f.state)?f:null}
+ const peakValley=computed(()=>good('peak_kwh')&&good('valley_kwh')?[Number(good('peak_kwh').value),Number(good('valley_kwh').value)]:null)
+diff --git a/frontend/src/views/admin/AdminBranchView.vue b/frontend/src/views/admin/AdminBranchView.vue
+index c85f24d..81c6144 100644
+--- a/frontend/src/views/admin/AdminBranchView.vue
++++ b/frontend/src/views/admin/AdminBranchView.vue
+@@ -1,4 +1,4 @@
+-<template><div><BranchRecordDetail v-if="record" :data="record" :page-url="adminBranchRecordPage" @back="record=null" /><template v-else> <AdminPageHeader class="mb-6" title="营业厅服务" /><div class="mb-5 flex flex-wrap gap-3"><select v-model.number="days" class="rounded-xl border border-line bg-white px-3 py-2" @change="load(0)"><option :value="7">近 7 天</option><option :value="14">近 14 天</option><option :value="30">近 30 天</option><option :value="90">近 90 天</option></select><input v-model.trim="outlet" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按营业厅名称筛选" @keyup.enter="load(0)" /><input v-model.trim="district" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按区县筛选" @keyup.enter="load(0)" /><input v-model.trim="worker" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按工作人员姓名筛选" @keyup.enter="load(0)" /><button class="staff-outline" @click="load(0)">查询</button><a v-if="!isDemo" :href="adminBranchReportExportUrl(days, outlet, district)" class="staff-outline">导出 CSV</a></div><BranchReport :data="report" :show-staff="true" :can-abort="me?.role === 'admin'" @detail="openRecord" @page="load" @abort="abortId=$event" /><Modal centered :open="!!abortId" title="中止营业厅服务" @close="abortId=''"><p>服务将标记为已中止，工作人员不能继续在该次服务中操作。</p><template #actions><button class="admin-cancel" @click="abortId=''">取消</button><button class="staff-primary" @click="abortService">确认中止</button></template></Modal><BranchWorkers v-if="me?.role === 'admin'" /><p v-if="error" role="alert" class="mt-3 text-sm text-red-700">{{ error }}</p></template></div></template>
++<template><div><BranchRecordDetail v-if="record" :data="record" :page-url="adminBranchRecordPage" :original-access="me?.role === 'admin' ? 'reason' : 'none'" @back="record=null" /><template v-else> <AdminPageHeader class="mb-6" title="营业厅服务" /><div class="mb-5 flex flex-wrap gap-3"><select v-model.number="days" class="rounded-xl border border-line bg-white px-3 py-2" @change="load(0)"><option :value="7">近 7 天</option><option :value="14">近 14 天</option><option :value="30">近 30 天</option><option :value="90">近 90 天</option></select><input v-model.trim="outlet" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按营业厅名称筛选" @keyup.enter="load(0)" /><input v-model.trim="district" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按区县筛选" @keyup.enter="load(0)" /><input v-model.trim="worker" class="rounded-xl border border-line bg-white px-3 py-2" placeholder="按工作人员姓名筛选" @keyup.enter="load(0)" /><button class="staff-outline" @click="load(0)">查询</button><a v-if="!isDemo" :href="adminBranchReportExportUrl(days, outlet, district)" class="staff-outline">导出 CSV</a></div><BranchReport :data="report" :show-staff="true" :can-abort="me?.role === 'admin'" @detail="openRecord" @page="load" @abort="abortId=$event" /><Modal centered :open="!!abortId" title="中止营业厅服务" @close="abortId=''"><p>服务将标记为已中止，工作人员不能继续在该次服务中操作。</p><template #actions><button class="admin-cancel" @click="abortId=''">取消</button><button class="staff-primary" @click="abortService">确认中止</button></template></Modal><BranchWorkers v-if="me?.role === 'admin'" /><p v-if="error" role="alert" class="mt-3 text-sm text-red-700">{{ error }}</p></template></div></template>
+ <script setup>
+ import AdminPageHeader from '../../components/AdminPageHeader.vue'
+ import { inject, onMounted, ref } from 'vue'
