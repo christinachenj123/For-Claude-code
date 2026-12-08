@@ -679,7 +679,7 @@ index 0000000..d3168f9
 +            "suggested_questions": ["哪些子户本期电量为 0？", "电费最高的子户有哪些？", "哪些子户电量对不上？"],
 +            "presentation": {"details": details, "annual_progress": None}, "policy": None}
 diff --git a/backend/app/billtypes/nonresidential.py b/backend/app/billtypes/nonresidential.py
-index 90f87c7..7d66a4f 100644
+index 90f87c7..05dcadf 100644
 --- a/backend/app/billtypes/nonresidential.py
 +++ b/backend/app/billtypes/nonresidential.py
 @@ -9,7 +9,7 @@ import re
@@ -691,7 +691,17 @@ index 90f87c7..7d66a4f 100644
  
  _COMMON = [
      FieldSpec('account_no', '户号', '基本信息', [r'户号', r'用户编号', r'客户编号'], 'digits', sensitive=True),
-@@ -61,11 +61,84 @@ def check_power_factor(fields):
+@@ -29,7 +29,8 @@ _COMMON = [
+     FieldSpec('max_demand_kw', '最大需量', '电量', [r'计费最大需量', r'本期最大需量'], unit='千瓦'),
+     FieldSpec('energy_fee', '本期电费', '电费', [r'本期电费'], unit='元'),
+     FieldSpec('power_factor_fee', '功率因数调整电费', '电费', [r'功率因数调整电费', r'力调电费'], unit='元'),
+-    FieldSpec('amount_due', '应缴金额', '电费', [r'本期应缴', r'应缴金额', r'应交金额', r'应缴电费'], unit='元', core=True),
++    FieldSpec('amount_due', '应缴金额', '电费', [r'本期应缴', r'应缴金额', r'应交金额', r'应缴电费', r'合计\s*[¥￥]'], unit='元', core=True),
++    FieldSpec('due_date', '交费截止日期', '基本信息', [r'[缴交]费截止日期?', r'最迟缴费日期?', r'缴费期限'], 'period'),
+ ]
+ 
+ 
+@@ -61,11 +62,89 @@ def check_power_factor(fields):
  
  class _NonResidential(BillTypePlugin):
      field_specs = _COMMON
@@ -711,7 +721,12 @@ index 90f87c7..7d66a4f 100644
 +        if wrapped is not None:
 +            fields['address'] = wrapped
 +            conflicts.pop('address', None)
-+        # 网上国网版式的账单周期起止日期竖排在标签下方，逐行匹配取不到
++        # 网上国网版式没有单列“应缴金额”：线上版“账单概况”的“合计 ¥…”即本期电费，打印版只有“本期电费”。
++        # 账单与交费截止日期并列给出的“本期电费”就是本期应交的金额。
++        if fields['amount_due'].value is None and fields['energy_fee'].value is not None and fields['due_date'].value is not None:
++            from dataclasses import replace
++            fields['amount_due'] = replace(fields['energy_fee'], key='amount_due', label='应缴金额', core=True)
++                # 网上国网版式的账单周期起止日期竖排在标签下方，逐行匹配取不到
 +        if fields['period'].value is None:
 +            spec = next(s for s in self.field_specs if s.key == 'period')
 +            column = extract_period_column(rows, spec, source)
@@ -777,7 +792,7 @@ index 90f87c7..7d66a4f 100644
  
  
  class AgriculturalPlugin(_NonResidential):
-@@ -116,7 +189,7 @@ CATEGORY_NOTES = {
+@@ -116,7 +195,7 @@ CATEGORY_NOTES = {
  }
  
  
@@ -786,7 +801,7 @@ index 90f87c7..7d66a4f 100644
      """非居民首次解读：只陈述字段，不使用居民阶梯、费率或示例结论。"""
      def good(k):
          f = facts.get(k) or {}
-@@ -128,6 +201,9 @@ def reading(status, facts, category=None, policy=None):
+@@ -128,6 +207,9 @@ def reading(status, facts, category=None, policy=None):
          vals = [f"{f['label']} {f['value']}{f.get('unit') or ''}" for k in keys if (f := good(k))]
          if vals:
              groups.append({'label': title, 'text': '；'.join(vals) + '。'})
@@ -796,7 +811,7 @@ index 90f87c7..7d66a4f 100644
      name = {'agriculture': '农业', 'commercial_industrial': '工商业'}.get(category, '非居民')
      if policy:
          policy_text = f"已匹配已发布的{name}电价政策“{policy['name']}”（{policy['effective_from']} 起），费用口径尚待业务校准，金额请以原件为准。"
-@@ -141,9 +217,12 @@ def reading(status, facts, category=None, policy=None):
+@@ -141,9 +223,12 @@ def reading(status, facts, category=None, policy=None):
              'presentation': {'details': groups, 'annual_progress': None}, 'policy': policy}
  
  
@@ -1748,10 +1763,10 @@ index 04d5494..cf7f02b 100644
      csv = boss.get("/api/admin/stats/export?days=3")
 diff --git a/backend/tests/test_long_bills.py b/backend/tests/test_long_bills.py
 new file mode 100644
-index 0000000..08358b0
+index 0000000..6fd4b27
 --- /dev/null
 +++ b/backend/tests/test_long_bills.py
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,222 @@
 +"""长账单回归（虚构脱敏样本）：页数分层上限、按需渲染、地址折行与竖排账期、受电点分项、小数点检查、集团户。
 +
 +真实样本的同类回归见 test_long_bills_real.py（需设置 BA_REAL_SAMPLES）。
@@ -1960,12 +1975,26 @@ index 0000000..08358b0
 +        b = db.get(Bill, bill["id"])
 +        assert b.extra["group"]["accounts_enc"] is None and b.extra["group"]["accounts"] == 30
 +    staff.post(f"/api/branch/services/{sid}/finish", json={"status": "aborted"})
++
++
++def test_online_layout_amount_due_and_due_date():
++    from app.billtypes.nonresidential import CommercialIndustrialPlugin
++    printed = group_rows([_seg("大工业用电", .05, .05, .3, .06),
++                          _seg("本期电量 1000千瓦时 本期电费 800.50元 交费截止日期 2024-11-11", .05, .2, .95, .21)])
++    fields, _ = CommercialIndustrialPlugin().extract(printed, "t")
++    assert fields["due_date"].value == "2024-11-11"
++    assert fields["amount_due"].value == "800.50" and fields["amount_due"].bbox == fields["energy_fee"].bbox
++    online = group_rows(printed[0].segments + printed[1].segments + [_seg("合计 ¥800.50", .05, .5, .95, .51)])
++    fields, conflicts = CommercialIndustrialPlugin().extract(online, "t")
++    assert fields["amount_due"].value == "800.50" and fields["amount_due"].page == 1 and not conflicts
++    no_due = group_rows([_seg("大工业用电", .05, .05, .3, .06), _seg("本期电费 800.50元", .05, .2, .95, .21)])
++    assert CommercialIndustrialPlugin().extract(no_due, "t")[0]["amount_due"].value is None   # 无截止日期不推定
 diff --git a/backend/tests/test_long_bills_real.py b/backend/tests/test_long_bills_real.py
 new file mode 100644
-index 0000000..b0d589f
+index 0000000..81a408d
 --- /dev/null
 +++ b/backend/tests/test_long_bills_real.py
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,99 @@
 +"""长账单真实样本回归（多受电点非居民账单、集团户账单，线上版与打印版）。
 +
 +真实账单含户名、户号、地址，不随代码提交：把样本放在一个目录里（文件名含“集团户线上版”“集团户打印版”
@@ -2058,7 +2087,9 @@ index 0000000..b0d589f
 +            pytest.skip("本环境未在居民渠道开放非居民账单")
 +        fields = {f.key: f.value for f in bill.fields}
 +        assert fields["period"] == "2024-10-01至2024-10-31"
-+        assert fields["energy_fee"] == "8037.87"
++        assert fields["energy_fee"] == "8037.87" and fields["amount_due"] == "8037.87"
++        assert fields["due_date"] == "2024-11-11"
++        assert bill.status != "need_more", [(f.key, f.state) for f in bill.fields if f.core]
 +        assert fields["address"].endswith("****")
 +        breakdown = bill.extra["breakdown"]
 +        assert len(breakdown["points"]) == 2
