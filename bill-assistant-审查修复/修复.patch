@@ -203,6 +203,354 @@ index 27d0f4b..1032a5e 100644
  
  
  @admin_router.post("/records/{service_id}/abort")
+diff --git a/backend/app/billtypes/base.py b/backend/app/billtypes/base.py
+index c84ff95..d73b9b8 100644
+--- a/backend/app/billtypes/base.py
++++ b/backend/app/billtypes/base.py
+@@ -16,6 +16,37 @@ NUM = r"(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)"
+ # 账单表头同一行里紧跟在地址、户名后面的其他栏目标签；取值到这些标签前为止。
+ HEADER_LABELS = r"供电服务单位|供电单位|服务单位|用电类别|电压等级|市场化属性|交费截止日期|缴费截止日期|总户数"
+ 
++# 网上国网账单备注里固定印着各类电费的构成公式（“工商业电费=…；居民电费=…；农业电费=…”），
++# 每张账单都有，不能据此判断账单类别。
++BOILERPLATE = re.compile(r"[\u4e00-\u9fff]{2,3}电费=|^录电费\+|=目录电费")
++USAGE_CATEGORY = re.compile(r"用电类别\s*[:：]?\s*([\u4e00-\u9fff（）()<>＜≤=\w-]{2,30})")
++
++
++def detection_rows(rows: list[Row]) -> list[Row]:
++    """判断账单类别用的行：去掉备注里的各类电费构成公式。"""
++    return [r for r in rows if not BOILERPLATE.search(r.text)]
++
++
++def usage_category(rows: list[Row]) -> str | None:
++    """表头“用电类别”的值（如 农业排灌、大工业用电、乡村居民生活用电）；没有时返回 None。"""
++    for r in rows[:40]:
++        if m := USAGE_CATEGORY.search(r.text):
++            return re.split(r"\s|电压等级|供电", m.group(1))[0] or None
++    return None
++
++
++def category_code(category: str | None) -> str | None:
++    """用电类别归入的账单类别：residential / agriculture / commercial_industrial；看不出时为 None。"""
++    if not category:
++        return None
++    if "居民" in category and "非居民" not in category:
++        return "residential"
++    if "农业" in category:
++        return "agriculture"
++    if re.search(r"工业|商业|非居民|照明|工商业", category):
++        return "commercial_industrial"
++    return None
++
+ 
+ @dataclass
+ class FieldSpec:
+diff --git a/backend/app/billtypes/generation.py b/backend/app/billtypes/generation.py
+new file mode 100644
+index 0000000..69409a8
+--- /dev/null
++++ b/backend/app/billtypes/generation.py
+@@ -0,0 +1,300 @@
++"""分布式发电（光伏）结算账单：网上国网线上版、打印版。居民端、营业厅两端开放。
++
++这是供电公司与发电户的结算单，不是缴费账单：“结算金额”= 上网电费 + 发电补助，是应结算给发电户的金额。
++
++版式：
++- 表头：发电户号、户名、发电地址、服务单位、纳税人类型、消纳方式、并网电压等级、发电方式，账单周期竖排；
++- 汇总行：“发电量 X 千瓦时 上网电量 Y 千瓦时 结算金额 Z 元”；
++- 本期电费明细：“分布式上网电费”“分布式电源发电补助”两类，列为 电量、电价、电费、税率、税额
++  （线上版按此顺序；打印版为 电量、电价、税率、税额、电费），补助可按多块发电计量表分行；
++- 电量分析：上网结算电量环比、年度累计上网电量。
++
++只做账单数字之间的核对（电量×电价=电费，上网电费+补助=结算金额），不判断上网电价、补助标准是否适用。
++"""
++from __future__ import annotations
++
++import re
++from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
++
++from app.billtypes.base import BillTypePlugin, FieldSpec, Rule, RuleOutcome
++from app.modules.recognize.extract import empty_field, extract_labeled, extract_period_column, extract_wrapped
++from app.modules.recognize.types import ExtractedField
++
++CODE = "generation"
++
++FIELD_SPECS = [
++    FieldSpec("account_no", "发电户号", "基本信息", [r"发电户号"], "digits", sensitive=True),
++    FieldSpec("account_name", "户名", "基本信息", [r"户名"], "text", sensitive=True),
++    FieldSpec("address", "发电地址", "基本信息", [r"发电地址"], "address", sensitive=True),
++    FieldSpec("period", "账单周期", "基本信息", [r"账单周期"], "period", core=True),
++    FieldSpec("consumption_mode", "消纳方式", "基本信息", [r"消纳方式"], "text"),
++    FieldSpec("generation_mode", "发电方式", "基本信息", [r"发电方式"], "text"),
++    FieldSpec("taxpayer_type", "纳税人类型", "基本信息", [r"纳税人类型"], "text"),
++    FieldSpec("grid_voltage", "并网电压等级", "基本信息", [r"并网电压等级"], "text"),
++    FieldSpec("generation_kwh", "发电量", "电量", [r"(?<!年度)发电量"], unit="度", core=True),
++    FieldSpec("grid_kwh", "上网电量", "电量", [r"(?<!累计)上网电量"], unit="度", core=True),
++    FieldSpec("settlement_amount", "结算金额", "电费", [r"结算金额"], unit="元", core=True),
++]
++# 取自本期电费明细表
++TABLE_SPECS = {
++    "grid_price": FieldSpec("grid_price", "上网电价", "电费", [], unit="元/度"),
++    "grid_fee": FieldSpec("grid_fee", "上网电费", "电费", [], unit="元"),
++    "subsidy_kwh": FieldSpec("subsidy_kwh", "补助电量", "电量", [], unit="度"),
++    "subsidy_price": FieldSpec("subsidy_price", "补助电价", "电费", [], unit="元/度"),
++    "subsidy_fee": FieldSpec("subsidy_fee", "发电补助", "电费", [], unit="元"),
++}
++
++_NUM = re.compile(r"^-?\d+(?:\.\d+)?$")
++_LINE = re.compile(r"^分布式(上网电费|电源发电补)")
++_COLUMNS = {"电量": "kwh", "电价": "price", "电费": "fee", "税率": "tax_rate", "税额": "tax"}
++_HEADER_LABELS = r"发电户号|户名|发电地址|服务单位|纳税人类型|消纳方式|并网电压等级|发电方式"
++
++
++def _dec(v) -> Decimal | None:
++    try:
++        return Decimal(str(v)) if v is not None else None
++    except InvalidOperation:
++        return None
++
++
++def parse_lines(rows) -> list[dict]:
++    """本期电费明细的各行：{kind: grid|subsidy, kwh, price, fee, tax_rate, tax, page, bbox}。
++
++    列顺序取自同表最近的表头行（“类别 电量 电价 …”），按文字块逐个对应，不按整行文字拆分
++    （打印版税额与电费紧挨着，整行文字会粘成“014088.48”）。"""
++    lines, header = [], None
++    for row in rows:
++        segs = [s for s in row.segments if not re.fullmatch(r"\s*[a-z]+\d*\s*", s.text)]   # 去掉水印
++        if not segs:
++            continue
++        first = segs[0].text.strip()
++        if first == "类别":
++            header = [_COLUMNS[s.text.strip()] for s in segs[1:] if s.text.strip() in _COLUMNS]
++            continue
++        if not header or not _LINE.match(first):
++            continue
++        nums = [s for s in segs[1:] if _NUM.match(s.text.strip())]
++        if len(nums) != len(header):
++            continue
++        line = {"kind": "grid" if "上网" in first else "subsidy", "page": row.page,
++                "bbox": (min(s.bbox[0] for s in segs), min(s.bbox[1] for s in segs),
++                         max(s.bbox[2] for s in segs), max(s.bbox[3] for s in segs)),
++                "conf": min(s.conf for s in segs)}
++        line.update({col: str(Decimal(s.text.strip())) for col, s in zip(header, nums)})
++        lines.append(line)
++    return lines
++
++
++def parse_analysis(rows) -> dict:
++    """右栏“电量分析”：上网结算电量环比、年度累计上网电量。"""
++    text = "".join(seg.text for row in rows for seg in row.segments if seg.bbox[0] > 0.6
++                   and not re.fullmatch(r"\s*[a-z]+\d*\s*", seg.text))
++    text = re.sub(r"\s+", "", text)
++    out = {"trend": None, "annual_year": None, "annual_kwh": None}
++    if m := re.search(r"上网结算电量为\d+千瓦时[,，]较上期[^)）]*[)）](增长|降低|增加|减少|持平)([\d.]+%)?", text):
++        out["trend"] = f"上网结算电量环比{m.group(1)}{m.group(2) or ''}"
++    if m := re.search(r"年度[(（](\d{4})年[)）]累计上网电量为(\d+)千瓦时", text):
++        out["annual_year"], out["annual_kwh"] = m.group(1), m.group(2)
++    return out
++
++
++def _table_field(key: str, value, lines: list[dict], source: str) -> ExtractedField:
++    f = empty_field(TABLE_SPECS[key])
++    if value is None or not lines:
++        return f
++    f.value = str(value)
++    f.page = lines[0]["page"]
++    f.bbox = (min(l["bbox"][0] for l in lines), min(l["bbox"][1] for l in lines),
++              max(l["bbox"][2] for l in lines), max(l["bbox"][3] for l in lines))
++    f.confidence = min(l["conf"] for l in lines)
++    f.located, f.source = True, source
++    return f
++
++
++class GenerationPlugin(BillTypePlugin):
++    code = CODE
++    name = "分布式发电结算账单"
++    field_specs = FIELD_SPECS
++
++    def detect(self, rows):
++        text = "\n".join(row.text for row in rows[:40])
++        return 0.95 if "发电户号" in text and re.search(r"上网电量|结算金额", text) else 0.0
++
++    def extract(self, rows, source):
++        fields, conflicts = extract_labeled(rows, self.field_specs, source)
++        for key, label in (("account_name", r"户名"), ("address", r"发电地址")):
++            spec = next(s for s in self.field_specs if s.key == key)
++            wrapped = extract_wrapped(rows, spec, label, source, stop_labels=_HEADER_LABELS)
++            if wrapped is not None and wrapped.value:
++                fields[key] = wrapped
++                conflicts.pop(key, None)
++        period = extract_period_column(rows, next(s for s in self.field_specs if s.key == "period"), source)
++        if period is not None:
++            fields["period"] = period
++            conflicts.pop("period", None)
++        lines = parse_lines(rows)
++        grid = [l for l in lines if l["kind"] == "grid"]
++        subsidy = [l for l in lines if l["kind"] == "subsidy"]
++        if len(grid) == 1:
++            fields["grid_price"] = _table_field("grid_price", grid[0].get("price"), grid, source)
++            fields["grid_fee"] = _table_field("grid_fee", grid[0].get("fee"), grid, source)
++        if subsidy:
++            prices = {l.get("price") for l in subsidy}
++            fields["subsidy_kwh"] = _table_field("subsidy_kwh", sum(Decimal(l["kwh"]) for l in subsidy), subsidy, source)
++            if len(prices) == 1:
++                fields["subsidy_price"] = _table_field("subsidy_price", prices.pop(), subsidy, source)
++            fields["subsidy_fee"] = _table_field("subsidy_fee", sum(Decimal(l["fee"]) for l in subsidy), subsidy, source)
++        return fields, conflicts
++
++    def breakdown(self, rows):
++        """结算明细与电量分析，存入 bill.extra，供解读和追问使用。"""
++        lines = [{k: v for k, v in l.items() if k not in ("bbox", "conf", "page")} for l in parse_lines(rows)]
++        return {"lines": lines, **parse_analysis(rows)}
++
++    @property
++    def rules(self):
++        return RULES
++
++
++def _num(fields, key):
++    f = fields.get(key)
++    return f.number if f is not None else None
++
++
++def _product_rule(kwh_key, price_key, fee_key, name):
++    def check(fields):
++        kwh, price, fee = _num(fields, kwh_key), _num(fields, price_key), _num(fields, fee_key)
++        if None in (kwh, price, fee):
++            return RuleOutcome("skipped", f"{name}的电量、电价或电费未识别")
++        expect = (kwh * price).quantize(Decimal("0.01"), ROUND_HALF_UP)
++        if abs(expect - fee) <= Decimal("0.02"):
++            return RuleOutcome("passed", f"{name}：{kwh}×{price}={expect} 元，与账单一致")
++        return RuleOutcome("failed", f"{name}：{kwh}×{price}={expect} 元，账单为 {fee} 元", [kwh_key, price_key, fee_key])
++    return check
++
++
++def _settlement(fields):
++    grid, subsidy, total = _num(fields, "grid_fee"), _num(fields, "subsidy_fee"), _num(fields, "settlement_amount")
++    if grid is None or total is None:
++        return RuleOutcome("skipped", "上网电费或结算金额未识别")
++    parts = grid + (subsidy or Decimal(0))
++    if parts == total:
++        return RuleOutcome("passed", f"上网电费 {grid} 元 + 发电补助 {subsidy or 0} 元 = 结算金额 {total} 元")
++    return RuleOutcome("failed", f"上网电费 {grid} 元 + 发电补助 {subsidy or 0} 元 = {parts} 元，账单结算金额为 {total} 元",
++                       ["grid_fee", "subsidy_fee", "settlement_amount"])
++
++
++def _subsidy_kwh(fields):
++    sub, gen = _num(fields, "subsidy_kwh"), _num(fields, "generation_kwh")
++    if sub is None or gen is None:
++        return RuleOutcome("skipped", "补助电量或发电量未识别")
++    if sub == gen:
++        return RuleOutcome("passed", f"补助电量 {sub} 度与发电量一致")
++    # 补助是否按全部发电量计算取决于项目类型，不一致只提示，不判为错误
++    return RuleOutcome("inconclusive", f"补助电量 {sub} 度与发电量 {gen} 度不同，请对照原件")
++
++
++RULES = [
++    Rule("gen_grid_fee", "上网电费=上网电量×上网电价", _product_rule("grid_kwh", "grid_price", "grid_fee", "上网电费")),
++    Rule("gen_subsidy_fee", "补助=补助电量×补助电价", _product_rule("subsidy_kwh", "subsidy_price", "subsidy_fee", "发电补助")),
++    Rule("gen_settlement", "上网电费+发电补助=结算金额", _settlement),
++    Rule("gen_subsidy_kwh", "补助电量与发电量", _subsidy_kwh),
++]
++
++
++# ---------------- 解读与追问 ----------------
++
++def _good(facts, k):
++    f = (facts or {}).get(k) or {}
++    return f if f.get("value") is not None and f.get("state") in ("confirmed", "user_confirmed") else None
++
++
++def _v(facts, k):
++    f = _good(facts, k)
++    return f["value"] if f else None
++
++
++def settlement_text(facts, detail=None) -> str | None:
++    grid, gp, gk = _v(facts, "grid_fee"), _v(facts, "grid_price"), _v(facts, "grid_kwh")
++    if grid is None:
++        return None
++    text = f"上网电费 {grid} 元" + (f"（上网电量 {gk} 度 × 上网电价 {gp} 元/度）" if gk and gp else "")
++    sub, sp, sk = _v(facts, "subsidy_fee"), _v(facts, "subsidy_price"), _v(facts, "subsidy_kwh")
++    lines = [l for l in (detail or {}).get("lines", []) if l["kind"] == "subsidy"]
++    if sub is not None:
++        how = ([f"补助电量 {sk} 度 × 补助电价 {sp} 元/度"] if sk and sp else []) + \
++              ([f"共 {len(lines)} 块发电计量表"] if len(lines) > 1 else [])
++        text += f"；发电补助 {sub} 元" + (f"（{'，'.join(how)}）" if how else "")
++    total = _v(facts, "settlement_amount")
++    if total is not None:
++        text += f"；合计即结算金额 {total} 元"
++    text += "。"
++    if sub is not None and Decimal(sub) == 0 and (sp is None or Decimal(sp) == 0):
++        text += "账单列示的发电补助电价为 0，本期没有补助金额，结算金额全部为上网电费；补助是否适用以并网协议和相关政策为准。"
++    taxes = {(l.get("tax_rate"), l.get("tax")) for l in (detail or {}).get("lines", [])}
++    if taxes and all(r is not None and Decimal(r) == 0 and t is not None and Decimal(t) == 0 for r, t in taxes):
++        text += "明细中税率、税额均为 0，账单备注说明本期电费为含税金额。"
++    return text
++
++
++def reading(status: str, facts: dict, detail: dict | None) -> dict:
++    gen, grid = _v(facts, "generation_kwh"), _v(facts, "grid_kwh")
++    mode = _v(facts, "consumption_mode")
++    vals = [f"{f['label']} {f['value']}{f.get('unit') or ''}" for k in
++            ("period", "generation_mode", "consumption_mode", "generation_kwh", "grid_kwh") if (f := _good(facts, k))]
++    details = [{"label": "发电与上网", "text": "；".join(vals) + "。" if vals else "电量信息待核对。"}]
++    if gen and grid and mode and "自发自用" in mode and Decimal(gen) >= Decimal(grid):
++        details[0]["text"] += (f"按账单数字推算，本期自发自用约 {Decimal(gen) - Decimal(grid)} 度（发电量 − 上网电量），"
++                               "这部分电量自己用掉了，不计入上网结算。")
++    if money := settlement_text(facts, detail):
++        details.append({"label": "结算金额构成", "text": money})
++    analysis = []
++    if detail and detail.get("trend"):
++        analysis.append(detail["trend"])
++    if detail and detail.get("annual_kwh") is not None:
++        analysis.append(f"{detail['annual_year']}年度累计上网电量 {detail['annual_kwh']} 度（截至本账期末）")
++    if analysis:
++        details.append({"label": "电量分析", "text": "；".join(analysis) + "。"})
++    details.append({"label": "说明", "text": "结算金额是供电公司按上网电量和发电补助应结算给发电户的金额，不是应缴电费；"
++                                            "到账方式和时间以结算协议为准。上网电价、补助标准以并网协议和正式文件为准，本系统只核对账单数字之间的关系。"})
++    total = _v(facts, "settlement_amount")
++    summary = "这是一份分布式发电结算账单（不是缴费账单）。" + (f"本期结算金额 {total} 元。" if total else "")
++    return {"status": status, "status_text": "已提取分布式发电结算信息；上网电价和补助标准以协议和正式文件为准。",
++            "summary": summary, "category": CODE, "category_name": "分布式发电",
++            "hero": {"fee_basis": "settlement_amount",
++                     **{k: {"value": f["value"], "unit": f.get("unit"), "state": f["state"]} if (f := facts.get(k)) and f.get("value") is not None else None
++                        for k in ("period", "settlement_amount")}},
++            "calc": [], "sections": [],
++            "suggested_questions": ["结算金额是怎么算出来的？", "发电量和上网电量有什么区别？", "发电补助是多少？"],
++            "presentation": {"details": details, "annual_progress": None}, "policy": None}
++
++
++def answer(question: str, facts: dict, detail: dict | None) -> str:
++    if re.search(r"补助|补贴", question):
++        sub, sp = _v(facts, "subsidy_fee"), _v(facts, "subsidy_price")
++        if sub is None:
++            return "这份账单的发电补助未能确认，请对照原件“发电补助电费明细”。"
++        text = f"本期发电补助 {sub} 元" + (f"，补助电价 {sp} 元/度" if sp else "") + "。"
++        if Decimal(sub) == 0:
++            text += "账单列示补助为 0，本期结算金额全部为上网电费。"
++        return text + "补助是否适用、标准多少，以并网协议和相关政策为准。"
++    if re.search(r"自用|自发|上网电量|发电量|区别|余电", question):
++        gen, grid = _v(facts, "generation_kwh"), _v(facts, "grid_kwh")
++        text = "发电量是光伏发电计量表（正向有功）记录的全部发电量；上网电量是关口计量表（反向有功）记录的、送入电网的电量。"
++        if gen and grid:
++            text += f"本期发电量 {gen} 度、上网电量 {grid} 度"
++            if Decimal(gen) >= Decimal(grid):
++                text += f"，差额约 {Decimal(gen) - Decimal(grid)} 度为自发自用"
++            text += "。"
++        return text
++    if re.search(r"累计|年度|今年", question):
++        if detail and detail.get("annual_kwh") is not None:
++            return f"截至本账期末，{detail['annual_year']}年度累计上网电量为 {detail['annual_kwh']} 度。"
++        return "这份账单未列出年度累计上网电量。"
++    if re.search(r"税", question):
++        t = _v(facts, "taxpayer_type")
++        return (f"纳税人类型：{t}。" if t else "") + "账单明细列示了税率和税额，备注说明本期电费为含税金额；开票和纳税事宜以税务规定和结算协议为准。"
++    if re.search(r"结算|金额|多少钱|收入|电费|怎么算", question):
++        money = settlement_text(facts, detail)
++        return ("结算金额构成：" + money) if money else "结算金额的明细未能确认，请对照原件“本期电费明细”。"
++    return "当前可以解释这份分布式发电结算账单中的发电量、上网电量、上网电费和发电补助；并网、结算到账等业务请向营业厅或供电服务热线咨询。"
 diff --git a/backend/app/billtypes/group.py b/backend/app/billtypes/group.py
 new file mode 100644
 index 0000000..d3168f9
@@ -679,19 +1027,26 @@ index 0000000..d3168f9
 +            "suggested_questions": ["哪些子户本期电量为 0？", "电费最高的子户有哪些？", "哪些子户电量对不上？"],
 +            "presentation": {"details": details, "annual_progress": None}, "policy": None}
 diff --git a/backend/app/billtypes/nonresidential.py b/backend/app/billtypes/nonresidential.py
-index 90f87c7..05dcadf 100644
+index 90f87c7..3258732 100644
 --- a/backend/app/billtypes/nonresidential.py
 +++ b/backend/app/billtypes/nonresidential.py
-@@ -9,7 +9,7 @@ import re
+@@ -8,8 +8,8 @@ from __future__ import annotations
+ import re
  from decimal import Decimal
  
- from app.billtypes.base import BillTypePlugin, FieldSpec, Rule, RuleOutcome
+-from app.billtypes.base import BillTypePlugin, FieldSpec, Rule, RuleOutcome
 -from app.modules.recognize.extract import extract_labeled
-+from app.modules.recognize.extract import extract_labeled, extract_period_column, extract_wrapped, summary_rows
++from app.billtypes.base import category_code, detection_rows, usage_category, BillTypePlugin, FieldSpec, Rule, RuleOutcome
++from app.modules.recognize.extract import empty_field, extract_labeled, online_layout_fallbacks, summary_rows
  
  _COMMON = [
      FieldSpec('account_no', '户号', '基本信息', [r'户号', r'用户编号', r'客户编号'], 'digits', sensitive=True),
-@@ -29,7 +29,8 @@ _COMMON = [
+@@ -25,11 +25,12 @@ _COMMON = [
+     FieldSpec('transformer_loss_kwh', '变损电量', '电量', [r'变损电量', r'变压器损耗电量'], unit='度'),
+     FieldSpec('line_loss_kwh', '线损电量', '电量', [r'线损电量'], unit='度'),
+     FieldSpec('reactive_kvarh', '无功电量', '电量', [r'无功电量'], unit='千乏时'),
+-    FieldSpec('power_factor', '功率因数', '基本信息', [r'本期功率因数', r'实际功率因数'], unit=None),
++    FieldSpec('power_factor', '功率因数', '基本信息', [r'本期功率因数', r'实际功率因数为?'], unit=None),
      FieldSpec('max_demand_kw', '最大需量', '电量', [r'计费最大需量', r'本期最大需量'], unit='千瓦'),
      FieldSpec('energy_fee', '本期电费', '电费', [r'本期电费'], unit='元'),
      FieldSpec('power_factor_fee', '功率因数调整电费', '电费', [r'功率因数调整电费', r'力调电费'], unit='元'),
@@ -701,7 +1056,7 @@ index 90f87c7..05dcadf 100644
  ]
  
  
-@@ -61,11 +62,89 @@ def check_power_factor(fields):
+@@ -61,11 +62,245 @@ def check_power_factor(fields):
  
  class _NonResidential(BillTypePlugin):
      field_specs = _COMMON
@@ -715,68 +1070,224 @@ index 90f87c7..05dcadf 100644
 -        return extract_labeled(rows, self.field_specs, source)
 +        rows = summary_rows(rows)
 +        fields, conflicts = extract_labeled(rows, self.field_specs, source)
-+        # 用电地址常折成两行、标签垂直居中，逐行匹配会取到右侧栏目或截掉后半段，按版面重新取
-+        spec = next(s for s in self.field_specs if s.key == 'address')
-+        wrapped = extract_wrapped(rows, spec, r'用电地址', source)
-+        if wrapped is not None:
-+            fields['address'] = wrapped
-+            conflicts.pop('address', None)
-+        # 网上国网版式没有单列“应缴金额”：线上版“账单概况”的“合计 ¥…”即本期电费，打印版只有“本期电费”。
-+        # 账单与交费截止日期并列给出的“本期电费”就是本期应交的金额。
-+        if fields['amount_due'].value is None and fields['energy_fee'].value is not None and fields['due_date'].value is not None:
-+            from dataclasses import replace
-+            fields['amount_due'] = replace(fields['energy_fee'], key='amount_due', label='应缴金额', core=True)
-+                # 网上国网版式的账单周期起止日期竖排在标签下方，逐行匹配取不到
-+        if fields['period'].value is None:
-+            spec = next(s for s in self.field_specs if s.key == 'period')
-+            column = extract_period_column(rows, spec, source)
-+            if column is not None:
-+                fields['period'] = column
++        online_layout_fallbacks(rows, self.field_specs, fields, conflicts, source)
++        # 多个台区各有实际功率因数（见用能分析），不是一个值；不作为账单字段，避免误标“待核对”
++        if 'power_factor' in conflicts:
++            conflicts.pop('power_factor')
++            fields['power_factor'] = empty_field(next(s for s in self.field_specs if s.key == 'power_factor'))
 +        return fields, conflicts
 +
 +
-+_POINT = re.compile(r'(?:受电点\s*[:：]\s*)?(受电点\s*\d+)\s*[（(]\s*电能表编号\s*[:：]\s*([\d、,，\s]+?)\s*[)）]'
-+                    r'(?:\s*(-?\d+(?:\.\d+)?)\s*元)?')
-+_METER = re.compile(r'电能表编号\s*[:：]\s*(\d+)\s*[,，]\s*电价\s*[:：]\s*(\S+)')
++# 受电点标题：线上版“* 受电点:受电点 1(电能表编号:100001、100002) 60.00元”，名称也可能是户名或公司名；
++# 打印版“受电点 1(电能表编号:100001)”。定比计量的电能表写作“100002(定比0.2)”。
++_RATIO = r'[（(]\s*定比\s*[\d.]+\s*[)）]'
++_POINT = re.compile(r'(?:受电点\s*[:：]\s*(?P<name>[^:：]+?)|(?P<plain>(?<![:：])受电点\s*\d+))\s*'
++                    r'[（(]\s*电能表编号\s*[:：]\s*(?P<meters>(?:[\d、,，\s]|' + _RATIO + r')+?)\s*[)）]'
++                    r'(?:\s*(?P<amount>-?\d+(?:\.\d+)?)\s*元)?')
++# 打印版受电点名称为户名时没有“受电点”字样：整行为“户名 (电能表编号:100003、100004)”
++_BARE_POINT = re.compile(r'(?P<name>[^:：*\s][^:：]{1,40}?)\s*[（(]\s*电能表编号\s*[:：]\s*(?P<meters>(?:[\d、,，\s]|' + _RATIO + r')+?)\s*[)）]'
++                         r'(?P<amount>)')
++_METER = re.compile(r'电能表编号\s*[:：]\s*(\d+)\s*(?:[（(]\s*定比\s*([\d.]+)\s*[)）])?\s*[,，]\s*电价\s*[:：]\s*(\S+)')
++
++
++def _point_name(name: str) -> str:
++    name = re.sub(r'\s+', ' ', name).strip()
++    return re.sub(r'^受电点\s*(\d+)$', r'受电点 \1', name)
 +
 +
 +def parse_breakdown(rows):
 +    """多受电点、多计量点账单的分项：受电点（含电能表）及其电费小计，计量点及其电价。
 +
 +    线上版“账单详情”每个受电点标题行带小计金额；打印版只列受电点和电能表，不含分项费用。
-+    只有一个受电点、也没有计量点信息时返回 None。"""
++    定比计量的电能表（如“定比0.2”）单独列出，ratio 为比例。
++    只有一个受电点、也没有多个计量点时返回 None。"""
 +    points: dict[str, dict] = {}
-+    meters: dict[str, str] = {}
++    meters: dict[tuple, dict] = {}
 +    for row in rows:
-+        for m in _POINT.finditer(row.text):
-+            name = re.sub(r'\s+', ' ', m.group(1)).replace('受电点', '受电点 ').replace('  ', ' ')
++        found = list(_POINT.finditer(row.text))
++        if not found and (bare := _BARE_POINT.fullmatch(row.text.strip())):
++            found = [bare]
++        for m in found:
++            name = _point_name(m.group('name') or m.groupdict().get('plain'))
 +            entry = points.setdefault(name, {'name': name, 'meters': [], 'amount': None})
-+            for meter in re.findall(r'\d+', m.group(2)):
++            for meter in re.findall(r'\d+(?:\s*' + _RATIO + ')?', m.group('meters')):
++                meter = re.sub(r'\s+', '', meter).replace('（', '(').replace('）', ')')
 +                if meter not in entry['meters']:
 +                    entry['meters'].append(meter)
-+            if m.group(3) is not None:
-+                entry['amount'] = str(Decimal(m.group(3)))
++            if m.group('amount'):
++                entry['amount'] = str(Decimal(m.group('amount')))
 +        for m in _METER.finditer(row.text):
-+            meters.setdefault(m.group(1), m.group(2))
-+    if len(points) < 2 and len(meters) < 2:
++            meters.setdefault((m.group(1), m.group(2)), {'no': m.group(1), 'ratio': m.group(2), 'tariff': m.group(3)})
++    parts = parse_parts(rows)
++    if len(points) < 2 and len(meters) < 2 and len(parts) < 2:
 +        return None
 +    items = list(points.values())
 +    has_amounts = bool(items) and all(p['amount'] is not None for p in items)
-+    return {'points': items, 'meters': [{'no': no, 'tariff': tariff} for no, tariff in meters.items()],
++    return {'points': items, 'meters': list(meters.values()),
 +            'has_amounts': has_amounts,
-+            'total': str(sum(Decimal(p['amount']) for p in items)) if has_amounts else None}
++            'total': str(sum(Decimal(p['amount']) for p in items)) if has_amounts else None,
++            'parts': parts, 'ratios': parse_ratios(rows), 'meter_parts': parse_meter_parts(rows)}
++
++
++_SUBTOTAL = re.compile(r'小计\s*[:：]\s*[¥￥]?\s*(-?\d+(?:\.\d+)?)')
++
++
++def parse_meter_parts(rows):
++    """按计量点（电能表）拆分的计费电量和电费，用于定比账单。
++
++    计费电量：普通计量点取电量明细第一行（总）的“计费电量”列，定比计量点取“定比x 电量”一行；
++    电费：线上版每个计量点后有“小计: ¥…”，打印版没有（为 None）。"""
++    sections = []
++    for i, row in enumerate(rows):
++        m = _METER.search(row.text)
++        if m:
++            tariff = m.group(3)
++            nxt = rows[i + 1].text.strip() if i + 1 < len(rows) else ''
++            # 打印版电价名称折到下一行（如“商业非居民照明”）
++            if nxt and len(nxt) <= 16 and not re.search(r'[\d:：]|明细|示数|受电点', nxt) and tariff.endswith(')'):
++                tariff += nxt
++            sections.append({'no': m.group(1), 'ratio': m.group(2), 'tariff': tariff, 'kwh': None, 'fee': None})
++            continue
++        if not sections or re.search(r'受电点', row.text):
++            continue
++        cur = sections[-1]
++        text = re.sub(r'\s+', ' ', row.text).strip()
++        if cur['ratio'] and cur['kwh'] is None and (r := _RATIO_ROW.match(text)):
++            cur['kwh'] = r.group(2)
++        elif not cur['ratio'] and cur['kwh'] is None:
++            tokens = re.sub(r'^[^\d-]*', '', text).split()
++            nums = []
++            for t in tokens:
++                if not _NUM.match(t):
++                    break
++                nums.append(t)
++            if len(nums) >= 8:
++                cur['kwh'] = nums[7]
++        if cur['fee'] is None and (f := _SUBTOTAL.search(text)):
++            cur['fee'] = str(Decimal(f.group(1)))
++    return sections if any(sec['ratio'] for sec in sections) else []
++
++
++_PART = re.compile(r'^(居民|农业|工商业)电费\s*[:：]\s*(.*)$')
++_NUM = re.compile(r'^-?\d+(?:\.\d+)?$')
++_RATIO_ROW = re.compile(r'^定比\s*([\d.]+)\s+(-?\d+(?:\.\d+)?)$')
++
++
++def parse_parts(rows):
++    """账单概况按用电类别分列的电费（如“居民电费:… 225 123.27”“工商业电费:… 56 41.73”）。
++
++    线上版、打印版都有；电价名称较长时折到下一行，计费数量和电费可能与第一行错开半行。"""
++    parts = []
++    for i, row in enumerate(rows):
++        for seg in row.segments:
++            m = _PART.match(seg.text.strip())
++            if not m:
++                continue
++            x0, y0, x1, y1 = seg.bbox
++            h = max(y1 - y0, 1e-6)
++            yc = (y0 + y1) / 2
++            nums = sorted((s for r in rows[max(i - 1, 0):i + 3] if r.page == row.page for s in r.segments
++                           if s.bbox[0] > x1 - 0.01 and s.bbox[0] < 0.66 and _NUM.match(s.text.strip())
++                           and abs((s.bbox[1] + s.bbox[3]) / 2 - yc) <= 1.2 * h), key=lambda s: s.bbox[0])
++            if len(nums) < 2:
++                continue
++            tariff = m.group(2).strip()
++            for r in rows[i + 1:i + 3]:
++                # 折行的电价名称：同一左边界、紧接在下方、不含数字的短文字
++                cont = [s for s in r.segments if r.page == row.page and abs(s.bbox[0] - x0) < 0.01
++                        and 0 < s.bbox[1] - y0 <= 2.5 * h and not re.search(r'\d|其中', s.text)]
++                if cont:
++                    tariff += cont[0].text.strip()
++                    break
++            parts.append({'kind': m.group(1) + '电费', 'tariff': tariff,
++                          'kwh': nums[0].text.strip(), 'fee': str(Decimal(nums[1].text.strip()))})
++    return parts
++
++
++def parse_ratios(rows):
++    """定比计量：电量明细中“定比0.2 56”一行，即按比例拆出、另按其他电价计费的电量。"""
++    found = []
++    for row in rows:
++        if (m := _RATIO_ROW.match(re.sub(r'\s+', ' ', row.text).strip())) and m.groups() not in found:
++            found.append(m.groups())
++    return [{'ratio': r, 'kwh': k} for r, k in found]
++
++
++def _fact(facts, key):
++    f = (facts or {}).get(key) or {}
++    return f['value'] if f.get('value') is not None and f.get('state') in ('confirmed', 'user_confirmed') else None
++
++
++def parts_text(breakdown, facts=None):
++    """按用电类别分部分的说明；定比账单说明比例拆分。少于两个部分时返回 None。"""
++    breakdown = breakdown or {}
++    meters = breakdown.get('meter_parts') or []
++    parts = breakdown.get('parts') or []
++    note = ''
++    if meters and all(m['kwh'] and m['fee'] for m in meters):
++        # 线上版：逐个计量点给出电量和小计
++        parts = [{'kind': f"电能表 {m['no']}" + (f"（定比{m['ratio']}）" if m['ratio'] else ''), 'tariff': m['tariff'],
++                  'kwh': m['kwh'], 'fee': m['fee'], 'price': _price_name(m['tariff'])} for m in meters]
++    elif len(parts) >= 2:
++        parts = [{**p, 'price': _price_name(p['tariff'])} for p in parts]
++    elif meters and all(m['kwh'] for m in meters):
++        # 打印版：只有电量，没有各计量点电费
++        text = '；'.join(f"电能表 {m['no']}" + (f"（定比{m['ratio']}）" if m['ratio'] else '') +
++                        f"（{m['tariff']}）计费电量 {m['kwh']} 千瓦时" for m in meters) + '。'
++        kwh = sum(Decimal(m['kwh']) for m in meters)
++        if (v := _fact(facts, 'total_kwh')) is not None:
++            text += f'各计量点电量合计 {kwh} 千瓦时，' + ('与本期电量一致。' if Decimal(v) == kwh else f'与本期电量 {v} 千瓦时不一致。')
++        parts = [{'kind': '', 'kwh': m['kwh'], 'price': _price_name(m['tariff'])} for m in meters]
++        return text + _ratio_text(breakdown, parts, kwh) + '这份账单（打印版）不含各计量点的电费小计；如需查看，请使用网上国网导出的线上版账单。'
++    else:
++        return None
++    text = '；'.join(f"{p['kind']}（{p['tariff']}）计费电量 {p['kwh']} 千瓦时、电费 {p['fee']} 元" for p in parts) + '。'
++    kwh = sum(Decimal(p['kwh']) for p in parts)
++    fee = sum(Decimal(p['fee']) for p in parts)
++    checks = []
++    if (v := _fact(facts, 'total_kwh')) is not None:
++        checks.append('电量合计与本期电量一致' if Decimal(v) == kwh else f'电量合计 {kwh} 千瓦时与本期电量 {v} 千瓦时不一致')
++    if (v := _fact(facts, 'energy_fee')) is not None:
++        checks.append('电费合计与本期电费一致' if Decimal(v) == fee else f'电费合计 {fee} 元与本期电费 {v} 元不一致，请核对原件')
++    text += f"各部分合计 {kwh} 千瓦时、{fee} 元" + ('，' + '，'.join(checks) if checks else '') + '。'
++    return text + _ratio_text(breakdown, parts, kwh)
++
++
++def _price_name(tariff):
++    """电价全称末尾的用电分类名称，如“(单一制)(10kV)其它照明”→“其它照明”。"""
++    name = re.sub(r'^(?:[（(][^）)]*[）)])+', '', tariff or '').strip()
++    return name or tariff
++
++
++def _ratio_text(breakdown, parts, kwh):
++    text = ''
++    for r in (breakdown.get('ratios') or []):
++        part = next((p for p in parts if Decimal(p['kwh']) == Decimal(r['kwh'])), None)
++        if part is None:
++            continue
++        rest = [p for p in parts if p is not part]
++        expect = (kwh * Decimal(r['ratio'])).quantize(Decimal('1'))
++        text += (f"“定比{r['ratio']}”表示同一块电能表的电量按比例拆分：其中 {r['ratio']} 的比例"
++                 f"（{kwh}×{r['ratio']}≈{expect} 千瓦时，账单为 {r['kwh']} 千瓦时）按{part['price']}电价计费，"
++                 f"其余 {'、'.join(p['kwh'] for p in rest)} 千瓦时按{'、'.join(p['price'] for p in rest)}电价计费。"
++                 '比例由供用电合同约定，如对拆分比例有疑问，请到营业厅核实。')
++    return text
 +
 +
 +def breakdown_text(breakdown, facts=None):
 +    """首次解读和追问共用的受电点分项说明。"""
 +    if not breakdown:
 +        return None
++    if len(breakdown['points']) < 2 and len(breakdown['meters']) < 2:
++        return None                                      # 单受电点、单计量点：只按用电类别分部分说明
++    if len(breakdown['points']) == 1 and (len(breakdown.get('parts') or []) >= 2 or breakdown.get('meter_parts')):
++        return None                                      # 单受电点的定比/分类账单由 parts_text 说明
 +    parts = []
 +    for p in breakdown['points']:
 +        meters = f"（电能表 {'、'.join(p['meters'])}）" if p['meters'] else ''
 +        parts.append(f"{p['name']}{meters}" + (f" {p['amount']} 元" if p['amount'] is not None else ''))
 +    if not parts:
-+        parts = [f"电能表 {m['no']}（{m['tariff']}）" for m in breakdown['meters']]
++        parts = [f"电能表 {m['no']}{'（定比' + m['ratio'] + '）' if m.get('ratio') else ''}（{m['tariff']}）" for m in breakdown['meters']]
 +    text = '；'.join(parts) + '。'
 +    if breakdown['has_amounts']:
 +        fee = (facts or {}).get('energy_fee') or {}
@@ -792,7 +1303,31 @@ index 90f87c7..05dcadf 100644
  
  
  class AgriculturalPlugin(_NonResidential):
-@@ -116,7 +195,7 @@ CATEGORY_NOTES = {
+@@ -73,7 +308,10 @@ class AgriculturalPlugin(_NonResidential):
+     name = '农业电费账单'
+ 
+     def detect(self, rows):
+-        text = '\n'.join(row.text for row in rows)
++        code = category_code(usage_category(rows))
++        if code is not None:
++            return 0.9 if code == self.code else 0.0
++        text = '\n'.join(row.text for row in detection_rows(rows))
+         if re.search(r'工商业|大工业|普通工业', text):
+             return 0.0
+         return 0.8 if re.search(r'农业生产|农业排灌|农业用电', text) and re.search(r'电量|电费', text) else 0.0
+@@ -84,7 +322,10 @@ class CommercialIndustrialPlugin(_NonResidential):
+     name = '工商业电费账单'
+ 
+     def detect(self, rows):
+-        text = '\n'.join(row.text for row in rows)
++        code = category_code(usage_category(rows))
++        if code is not None:
++            return 0.9 if code == self.code else 0.0
++        text = '\n'.join(row.text for row in detection_rows(rows))
+         if re.search(r'农业生产|农业排灌|农业用电', text):
+             return 0.0
+         return 0.8 if re.search(r'工商业|大工业|普通工业', text) and re.search(r'电量|电费', text) else 0.0
+@@ -116,7 +357,7 @@ CATEGORY_NOTES = {
  }
  
  
@@ -801,17 +1336,19 @@ index 90f87c7..05dcadf 100644
      """非居民首次解读：只陈述字段，不使用居民阶梯、费率或示例结论。"""
      def good(k):
          f = facts.get(k) or {}
-@@ -128,6 +207,9 @@ def reading(status, facts, category=None, policy=None):
+@@ -128,6 +369,11 @@ def reading(status, facts, category=None, policy=None):
          vals = [f"{f['label']} {f['value']}{f.get('unit') or ''}" for k in keys if (f := good(k))]
          if vals:
              groups.append({'label': title, 'text': '；'.join(vals) + '。'})
 +    points = breakdown_text(breakdown, facts)
 +    if points:
 +        groups.append({'label': '受电点分项', 'text': points})
++    if mixed := parts_text(breakdown, facts):
++        groups.append({'label': '分类电费', 'text': mixed})
      name = {'agriculture': '农业', 'commercial_industrial': '工商业'}.get(category, '非居民')
      if policy:
          policy_text = f"已匹配已发布的{name}电价政策“{policy['name']}”（{policy['effective_from']} 起），费用口径尚待业务校准，金额请以原件为准。"
-@@ -141,9 +223,12 @@ def reading(status, facts, category=None, policy=None):
+@@ -141,9 +387,18 @@ def reading(status, facts, category=None, policy=None):
              'presentation': {'details': groups, 'annual_progress': None}, 'policy': policy}
  
  
@@ -819,12 +1356,61 @@ index 90f87c7..05dcadf 100644
 +def answer(question, facts, breakdown=None):
      """字段回显和通用定义；无类别政策时不猜标准和计算结果。"""
      keys = []
++    if re.search(r'定比|居民电费|工商业电费|农业电费|分类|两种电价|两个电价', question):
++        mixed = parts_text(breakdown, facts)
++        return ('分部分计费：' + mixed) if mixed else '这份账单没有按比例拆分或按用电类别分开计费的部分。'
 +    if re.search(r'受电点|计量点|电能表|分表|哪块表', question):
 +        points = breakdown_text(breakdown, facts)
-+        return ('各受电点分项：' + points) if points else '这份账单未列出多个受电点或计量点的分项信息。'
++        if points:
++            return '各受电点分项：' + points
++        mixed = parts_text(breakdown, facts)
++        return ('分部分计费：' + mixed) if mixed else '这份账单未列出多个受电点或计量点的分项信息。'
      if re.search(r'功率因数|力调', question):
          keys = ['power_factor', 'power_factor_fee']
          intro = '功率因数和调整电费的适用标准，需要依据该户实际情况及正式政策核实。'
+diff --git a/backend/app/billtypes/residential.py b/backend/app/billtypes/residential.py
+index 56d4146..dd9ab7b 100644
+--- a/backend/app/billtypes/residential.py
++++ b/backend/app/billtypes/residential.py
+@@ -9,8 +9,8 @@ import re
+ from decimal import ROUND_HALF_UP, Decimal
+ 
+ from app.billtypes import unified
+-from app.billtypes.base import NUM, BillTypePlugin, FieldSpec, Rule, RuleOutcome, d, line_kind
+-from app.modules.recognize.extract import extract_labeled
++from app.billtypes.base import category_code, detection_rows, usage_category, NUM, BillTypePlugin, FieldSpec, Rule, RuleOutcome, d, line_kind
++from app.modules.recognize.extract import online_layout_fallbacks, extract_labeled
+ from app.modules.recognize.types import ExtractedField, Row
+ 
+ CENT = Decimal("0.01")
+@@ -186,7 +186,10 @@ class ResidentialPlugin(BillTypePlugin):
+     NON_RESIDENTIAL = re.compile(r"需量|力调|功率因数|基本电费|容量电费|上网电量|发电量|农业生产|工商业|集团户编号")
+ 
+     def detect(self, rows: list[Row]) -> float:
+-        text = "\n".join(r.text for r in rows)
++        code = category_code(usage_category(rows))
++        if code is not None:                 # 表头“用电类别”明示时以它为准
++            return 0.9 if code == self.code else 0.0
++        text = "\n".join(r.text for r in detection_rows(rows))
+         if self.NON_RESIDENTIAL.search(text):
+             return 0.0
+         score = 0.0
+@@ -201,6 +204,7 @@ class ResidentialPlugin(BillTypePlugin):
+     def extract(self, rows: list[Row], source: str):
+         if unified.is_unified(rows):
+             fields, conflicts, _ = unified.parse(rows, source, self.field_specs)
++            online_layout_fallbacks(rows, self.field_specs, fields, conflicts, source)
+             return fields, conflicts
+         fields, conflicts = extract_labeled(rows, self.field_specs, source)
+         for row in rows:
+@@ -224,6 +228,7 @@ class ResidentialPlugin(BillTypePlugin):
+                         key=key, label=f"{name}{label}", group=group, unit=unit, core=False,
+                         value=value, confidence=conf, page=row.page, bbox=bbox, located=True,
+                         source=source, raw=m.group(0))
++        online_layout_fallbacks(rows, self.field_specs, fields, conflicts, source)
+         return fields, conflicts
+ 
+     def layout(self, rows: list[Row]) -> dict | None:
 diff --git a/backend/app/core/config.py b/backend/app/core/config.py
 index 2ccc188..937d642 100644
 --- a/backend/app/core/config.py
@@ -864,7 +1450,7 @@ index 2ccc188..937d642 100644
          if self.nonresidential_channels is None:
              return {"branch"} if self.env == "prod" else {"resident", "branch"}
 diff --git a/backend/app/modules/chat/orchestrator.py b/backend/app/modules/chat/orchestrator.py
-index 604a20f..2c57bed 100644
+index 604a20f..232c23d 100644
 --- a/backend/app/modules/chat/orchestrator.py
 +++ b/backend/app/modules/chat/orchestrator.py
 @@ -83,6 +83,15 @@ def answer(db: Session, bill: Bill, message: str, session_id: str) -> ChatMessag
@@ -883,8 +1469,15 @@ index 604a20f..2c57bed 100644
      from app.modules.content.faq import cited_answer, current_faq, model_choices
      from app.modules.content.faq_match import select_faq
      faq = current_faq(db) if category != "超范围" else None
-@@ -93,7 +102,8 @@ def answer(db: Session, bill: Bill, message: str, session_id: str) -> ChatMessag
+@@ -91,9 +100,15 @@ def answer(db: Session, bill: Bill, message: str, session_id: str) -> ChatMessag
+         text, citation = cited_answer(faq, index, bill.bill_type)
+         return reply(text, {"route": "published_faq", "citations": [citation]})
  
++    if bill.bill_type == 'generation':
++        from app.billtypes.generation import answer as generation_answer
++        return reply(generation_answer(masked_q, facts_of(bill), (bill.extra or {}).get('breakdown')),
++                     {'route': 'generation_confirmed_fields', 'citations': []})
++
      if bill.bill_type in ('agriculture', 'commercial_industrial'):
          from app.billtypes.nonresidential import answer as nonresidential_answer
 -        return reply(nonresidential_answer(masked_q, facts_of(bill)), {'route': 'nonresident_confirmed_fields', 'citations': []})
@@ -959,10 +1552,10 @@ index e6ba0bf..deb4ab6 100644
  
  def progress_of(db: Session, bill_id: str) -> str | None:
 diff --git a/backend/app/modules/recognize/extract.py b/backend/app/modules/recognize/extract.py
-index 3b9c60f..73b8a77 100644
+index 3b9c60f..de2442c 100644
 --- a/backend/app/modules/recognize/extract.py
 +++ b/backend/app/modules/recognize/extract.py
-@@ -70,3 +70,94 @@ def locate_value(rows: list[Row], value: str) -> tuple[int, tuple, float] | None
+@@ -70,3 +70,131 @@ def locate_value(rows: list[Row], value: str) -> tuple[int, tuple, float] | None
                  bbox, conf = row.locate(m.start(), m.end())
                  return row.page, bbox, conf
      return None
@@ -976,7 +1569,7 @@ index 3b9c60f..73b8a77 100644
 +    标签可以单独成块（“用电地址”），也可以和第一行值粘在一起（“用电地址江苏省…”）。
 +    """
 +    from app.billtypes.base import HEADER_LABELS
-+    stop = re.compile(rf"^(?:{stop_labels or HEADER_LABELS})")
++    stop = re.compile(rf"^(?:{stop_labels or HEADER_LABELS + '|户号|户名|用电地址|发电户号|发电地址'})")
 +    head = re.compile(rf"^(?:{label})\s*[:：]?\s*")
 +    for row in rows:
 +        for seg in row.segments:
@@ -1057,6 +1650,43 @@ index 3b9c60f..73b8a77 100644
 +            f.located, f.source, f.raw = True, source, " ".join(s.text for s in used)
 +            return f
 +    return None
++
++
++def fix_header_layout(rows: list[Row], specs: list[FieldSpec], fields: dict, conflicts: dict, source: str) -> None:
++    """网上国网版式表头：户名、用电地址常折成两行、标签垂直居中，逐行匹配会取错或截断，按版面重新取。"""
++    for key, label in (("account_name", r"户名"), ("address", r"用电地址")):
++        spec = next((s for s in specs if s.key == key), None)
++        if spec is None:
++            continue
++        wrapped = extract_wrapped(rows, spec, label, source)
++        if wrapped is not None and wrapped.value:
++            fields[key] = wrapped
++            conflicts.pop(key, None)
++
++
++ADJUSTING_KEYS = ("balance", "arrears", "carry_in", "carry_out", "adjustment", "penalty")
++
++
++def online_layout_fallbacks(rows: list[Row], specs: list[FieldSpec], fields: dict, conflicts: dict, source: str) -> None:
++    """网上国网版式（线上版、打印版）的共同补救：
++    - 户名、用电地址折行：按版面取；
++    - 账单周期起止日期竖排在标签下方：按列取；
++    - 没有单列“应缴金额”：与交费截止日期并列给出的“本期电费”即本期应交金额。
++      账单上有余额、欠费、结转、调整、违约金等会改变应交金额的项目时不推定。"""
++    fix_header_layout(rows, specs, fields, conflicts, source)
++    period = fields.get("period")
++    spec = next((s for s in specs if s.key == "period"), None)
++    if spec is not None and (period is None or period.value is None):
++        column = extract_period_column(rows, spec, source)
++        if column is not None:
++            fields["period"] = column
++            conflicts.pop("period", None)
++    due, fee, date = fields.get("amount_due"), fields.get("energy_fee"), fields.get("due_date")
++    adjusting = any(fields.get(k) is not None and fields[k].value not in (None, "0", "0.00") for k in ADJUSTING_KEYS)
++    if due is not None and due.value is None and fee is not None and fee.value is not None \
++            and date is not None and date.value is not None and not adjusting:
++        from dataclasses import replace
++        fields["amount_due"] = replace(fee, key="amount_due", label=due.label, group=due.group, unit=due.unit, core=due.core)
 diff --git a/backend/app/modules/recognize/ocr.py b/backend/app/modules/recognize/ocr.py
 index 59ccd68..15aa21b 100644
 --- a/backend/app/modules/recognize/ocr.py
@@ -1277,18 +1907,20 @@ index 45b91d1..065a745 100644
  
  def purge_files(bill_id: str) -> None:
 diff --git a/backend/app/pipeline.py b/backend/app/pipeline.py
-index 399c0c5..66c6ddb 100644
+index 399c0c5..2ae0a15 100644
 --- a/backend/app/pipeline.py
 +++ b/backend/app/pipeline.py
-@@ -12,15 +12,20 @@ from app.modules.gateway.sensitive import protect, reveal
+@@ -12,21 +12,31 @@ from app.modules.gateway.sensitive import protect, reveal
  
  from app.billtypes.residential import PLUGINS as RESIDENTIAL_PLUGINS, detect_type as detect_residential
  from app.billtypes.nonresidential import AgriculturalPlugin, CommercialIndustrialPlugin
 +from app.billtypes.group import GroupPlugin
++from app.billtypes.generation import GenerationPlugin
 +GROUP_PLUGIN = GroupPlugin()
++GENERATION_PLUGIN = GenerationPlugin()   # 分布式发电结算单：居民端、营业厅两端开放
  NONRESIDENTIAL_PLUGINS = [AgriculturalPlugin(), CommercialIndustrialPlugin()]
 -PLUGINS = [*RESIDENTIAL_PLUGINS, *NONRESIDENTIAL_PLUGINS]
-+PLUGINS = [*RESIDENTIAL_PLUGINS, *NONRESIDENTIAL_PLUGINS, GROUP_PLUGIN]
++PLUGINS = [*RESIDENTIAL_PLUGINS, *NONRESIDENTIAL_PLUGINS, GROUP_PLUGIN, GENERATION_PLUGIN]
  NONRESIDENTIAL_CODES = {p.code for p in NONRESIDENTIAL_PLUGINS}
 +BRANCH_ONLY_CODES = {GROUP_PLUGIN.code}   # 集团户明细含上千子户信息，只在营业厅渠道开放
  TYPE_NAMES = {p.code: p.name for p in PLUGINS}
@@ -1299,10 +1931,20 @@ index 399c0c5..66c6ddb 100644
      """返回 (插件, 候选类别)。类别不确定或多类混合时插件为 None、候选非空，交给人工确认，不套用居民规则。"""
 +    if GROUP_PLUGIN.detect(rows) >= .8:
 +        return GROUP_PLUGIN, []
++    if GENERATION_PLUGIN.detect(rows) >= .8:
++        return GENERATION_PLUGIN, []
      matches = [p for p in NONRESIDENTIAL_PLUGINS if p.detect(rows) >= .8]
      if len(matches) == 1:
          return matches[0], []
-@@ -37,6 +42,8 @@ def plugin_for(code: str | None):
+     if len(matches) > 1:
+         return None, [p.code for p in matches]
+-    text = '\n'.join(row.text for row in rows)
++    from app.billtypes.base import detection_rows
++    text = '\n'.join(row.text for row in detection_rows(rows))
+     if NONRESIDENTIAL_HINT.search(text):
+         return None, [p.code for p in NONRESIDENTIAL_PLUGINS]
+     return detect_residential(rows), []
+@@ -37,6 +47,8 @@ def plugin_for(code: str | None):
  
  
  def channel_allows(bill: Bill, plugin) -> bool:
@@ -1311,7 +1953,7 @@ index 399c0c5..66c6ddb 100644
      if plugin.code not in NONRESIDENTIAL_CODES:
          return True
      return (bill.channel or "resident") in get_settings().channels_for_nonresidential()
-@@ -58,15 +65,23 @@ log = logging.getLogger(__name__)
+@@ -58,15 +70,23 @@ log = logging.getLogger(__name__)
  
  def read_segments(bill: Bill) -> tuple[list[Segment], str]:
      s = get_settings()
@@ -1337,7 +1979,7 @@ index 399c0c5..66c6ddb 100644
              engine = engine or ocr.get_engine(s.ocr_engine)
              segs += engine.recognize(page_image(bill.id, page), page)
              used_ocr = True
-@@ -140,6 +155,7 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
+@@ -140,6 +160,7 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
          bill.bill_type, bill.status, bill.stage = plugin.code, "unsupported", "done"
          bill.first_reading = {**first_reading.build("unsupported", {}),
                                "status_text": f"{plugin.name}的解读暂未在此渠道开放，请到营业厅咨询。"}
@@ -1345,7 +1987,7 @@ index 399c0c5..66c6ddb 100644
          return
      bill.bill_type = plugin.code
      fields, conflicts = plugin.extract(rows, source)
-@@ -152,7 +168,9 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
+@@ -152,7 +173,9 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
          if area["scope"] == "outside" and any("江苏" in t for t in header):
              area = {"scope": "unknown", "city": None}
      if area["scope"] == "outside":
@@ -1356,7 +1998,7 @@ index 399c0c5..66c6ddb 100644
          bill.first_reading = first_reading.build("out_of_area", {}, area=area)
          bill.process_ms = int((time.monotonic() - started) * 1000)
          return
-@@ -160,9 +178,16 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
+@@ -160,9 +183,16 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
      layout = plugin.layout(rows) if hasattr(plugin, "layout") else None
      bill.extra = {**(bill.extra or {}), "conflicts": {k: values for k, values in conflicts.items() if k in fields and not fields[k].sensitive},
                    "area": area, "layout": layout}
@@ -1374,7 +2016,7 @@ index 399c0c5..66c6ddb 100644
      bill.stage = "done"
      from app.modules import incidents
      incidents.resolve(db, bill.id)
-@@ -175,7 +200,8 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
+@@ -175,10 +205,12 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
  
  
  def _save_assessment(db: Session, bill: Bill, plugin, fields: dict[str, ExtractedField],
@@ -1383,8 +2025,13 @@ index 399c0c5..66c6ddb 100644
 +                     tables: dict | None = None) -> None:
      s = get_settings()
      a = assess(plugin, fields, conflicts, s.min_confidence, user_confirmed, review_relations=review_relations)
-     bill.status = "partial" if plugin.code != "residential" and a.status == "ok" else a.status
-@@ -214,9 +240,25 @@ def _save_assessment(db: Session, bill: Bill, plugin, fields: dict[str, Extracte
+-    bill.status = "partial" if plugin.code != "residential" and a.status == "ok" else a.status
++    # 非居民费用口径仍在校准，最好也只到“部分确认”；分布式发电结算单只核对账单内数字，可以完全确认
++    bill.status = "partial" if plugin.code not in ("residential", GENERATION_PLUGIN.code) and a.status == "ok" else a.status
+     from app.modules.auth.crypto import digest
+     account = fields.get("account_no")
+     account_key = digest(account.value, "bill-account") if account and account.value and a.states["account_no"].state in ("confirmed", "user_confirmed") else None
+@@ -214,9 +246,29 @@ def _save_assessment(db: Session, bill: Bill, plugin, fields: dict[str, Extracte
          calculation["checks"] = [{"rule": rule.id, "name": rule.name, "outcome": out.outcome,
                                     "detail": out.detail, "fields": out.fields}
                                    for rule in plugin.rules for out in [rule.check(effective)]]
@@ -1403,6 +2050,10 @@ index 399c0c5..66c6ddb 100644
 +        bill.extra = extra
 +        bill.first_reading = group.reading(bill.status, facts, extra["group"])
 +        return
++    if plugin.code == GENERATION_PLUGIN.code:
++        from app.billtypes.generation import reading as generation_reading
++        bill.first_reading = generation_reading(bill.status, facts, (bill.extra or {}).get("breakdown"))
++        return
      if plugin.code != "residential":
          from app.billtypes.nonresidential import reading
 -        bill.first_reading = reading(bill.status, facts, plugin.code, (bill.extra or {}).get("policy_snapshot"))
@@ -1411,7 +2062,7 @@ index 399c0c5..66c6ddb 100644
          return
      from app.modules.content.service import published
      content = {"first_reading": published(db, "first_reading"), "suggestions": published(db, "suggestions")}
-@@ -266,6 +308,8 @@ def purge_expired(db: Session) -> int:
+@@ -266,6 +318,8 @@ def purge_expired(db: Session) -> int:
      for b in bills:
          purge_files(b.id)
          b.sensitive_raw = None
@@ -1420,6 +2071,15 @@ index 399c0c5..66c6ddb 100644
          b.purged_at = now
      return len(bills)
  
+@@ -288,6 +342,8 @@ def refresh_policy_check(db: Session, bill: Bill, fields=None) -> bool:
+         result = RuleOutcome("skipped", "账期待核对，请按原件补填或确认")
+     elif not area_ok:
+         result = RuleOutcome("skipped", "适用地区尚未确认或不在支持范围，暂不判断政策")
++    elif bill.bill_type == GENERATION_PLUGIN.code:
++        result = RuleOutcome("skipped", "上网电价、补助标准以并网协议和正式文件为准，只核对账单数字之间的关系")
+     elif bill.bill_type != "residential":
+         result = RuleOutcome("skipped", "非居民费用口径仍在试用校准，仅解释已确认字段，不生成政策待办")
+     elif not prices_ok:
 diff --git a/backend/app/worker/main.py b/backend/app/worker/main.py
 index 055009e..324ba04 100644
 --- a/backend/app/worker/main.py
@@ -1463,10 +2123,10 @@ index 055009e..324ba04 100644
          job = db.get(Job, job_id)
 diff --git a/backend/tests/long_bill_samples.py b/backend/tests/long_bill_samples.py
 new file mode 100644
-index 0000000..422f979
+index 0000000..f6e34b7
 --- /dev/null
 +++ b/backend/tests/long_bill_samples.py
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,298 @@
 +"""虚构的长账单样本（集团户账单），按网上国网集团户账单的版式生成，用于回归测试。
 +
 +所有户号、户名、地址、数值均为虚构。版式要点与真实账单一致：
@@ -1709,6 +2369,62 @@ index 0000000..422f979
 +    w.y += 0.02
 +    _fee_table(w, accs)
 +    return w.doc.tobytes()
++
++
++def generation_bill_pdf(*, printed: bool = False, subsidy_price: str = "0.18", meters: int = 1,
++                        settlement: str | None = None) -> bytes:
++    """返回虚构分布式光伏结算账单 PDF（单页）。printed=True 时明细列顺序为打印版（电价 税率 税额 电费）。"""
++    w = _Writer()
++    w.new_page()
++    w.text(0.40, 0.06, "国网江苏省电力公司 电费账单", 11)
++    w.text(0.13, 0.12, "账单周期", 7)
++    w.text(0.12, 0.137, "2024-08-01", 7)
++    w.text(0.151, 0.154, "至", 7)
++    w.text(0.12, 0.171, "2024-08-31", 7)
++    w.text(0.30, 0.12, "发电户号 3200000000001", 7)
++    w.text(0.62, 0.12, "服务单位测试供电所", 7)
++    w.text(0.30, 0.137, "户名测试光伏科技有限公司", 7)
++    w.text(0.62, 0.137, "发电地址江苏省测试县示例路8号", 7)
++    w.text(0.30, 0.154, "纳税人类型一般纳税人", 7)
++    w.text(0.62, 0.154, "消纳方式自发自用余电上网", 7)
++    w.text(0.30, 0.171, "并网电压等级交流380V", 7)
++    w.text(0.62, 0.171, "发电方式光伏发电", 7)
++    gen_kwh, grid_kwh, grid_price = 3000, 1000, Decimal("0.391")
++    grid_fee = (grid_kwh * grid_price).quantize(Decimal("0.01"), ROUND_HALF_UP)
++    per = [gen_kwh // meters + (gen_kwh % meters if i == 0 else 0) for i in range(meters)]
++    sub_fees = [(k * Decimal(subsidy_price)).quantize(Decimal("0.01"), ROUND_HALF_UP) for k in per]
++    total = settlement or str(grid_fee + sum(sub_fees))
++    w.text(0.06, 0.222, f"发电量 {gen_kwh} 千瓦时", 8)
++    w.text(0.30, 0.222, f"上网电量 {grid_kwh} 千瓦时", 8)
++    w.text(0.55, 0.222, f"结算金额 {total} 元", 8)
++    for k, line in enumerate(["1.本期电量", "您本期(2024年08月01日至08月31日)的上网结算",
++                              f"电量为{grid_kwh}千瓦时,较上期(2024年07月01日至07月", "31日)降低12.5%。",
++                              "2.累计电量", "截止2024年08月31日,您年度(2024年)累计上网", "电量为8000千瓦时。"]):
++        w.text(0.673, 0.30 + k * 0.013, line, 6.5)
++    cols = ["电量", "电价", "税率", "税额", "电费"] if printed else ["电量", "电价", "电费", "税率", "税额"]
++    xs = [0.32, 0.39, 0.45, 0.51, 0.57]
++
++    def table(y, rows):
++        w.text(0.067, y, "类别", 7)
++        for x, c in zip(xs, cols):
++            w.text(x, y, c, 7)
++        for i, (name, vals) in enumerate(rows):
++            w.text(0.067, y + 0.018 * (i + 1), name, 7)
++            for x, c in zip(xs, cols):
++                w.text(x, y + 0.018 * (i + 1), vals[c], 7)
++
++    grid_row = ("分布式上网电费", {"电量": str(grid_kwh), "电价": str(grid_price), "电费": str(grid_fee), "税率": "0", "税额": "0"})
++    sub_rows = [("分布式电源发电补助", {"电量": str(k), "电价": subsidy_price, "电费": str(f), "税率": "0", "税额": "0"})
++                for k, f in zip(per, sub_fees)]
++    if printed:
++        table(0.42, [grid_row, *sub_rows])
++    else:
++        w.text(0.06, 0.40, "* 上网电量电费明细", 8)
++        table(0.46, [grid_row])
++        w.text(0.06, 0.52, "* 发电补助电费明细", 8)
++        table(0.56, sub_rows)
++    w.text(0.06, 0.75, "备注: 1.本期账单电费含税金额。", 7)
++    return w.doc.tobytes()
 diff --git a/backend/tests/test_branch.py b/backend/tests/test_branch.py
 index 7effeeb..482e94f 100644
 --- a/backend/tests/test_branch.py
@@ -1763,10 +2479,10 @@ index 04d5494..cf7f02b 100644
      csv = boss.get("/api/admin/stats/export?days=3")
 diff --git a/backend/tests/test_long_bills.py b/backend/tests/test_long_bills.py
 new file mode 100644
-index 0000000..6fd4b27
+index 0000000..7b23c29
 --- /dev/null
 +++ b/backend/tests/test_long_bills.py
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,410 @@
 +"""长账单回归（虚构脱敏样本）：页数分层上限、按需渲染、地址折行与竖排账期、受电点分项、小数点检查、集团户。
 +
 +真实样本的同类回归见 test_long_bills_real.py（需设置 BA_REAL_SAMPLES）。
@@ -1787,7 +2503,7 @@ index 0000000..6fd4b27
 +from app.modules.recognize.rows import group_rows
 +from app.modules.recognize.types import Segment
 +from app.modules.upload.service import bill_dir as upload_dir
-+from tests.long_bill_samples import accounts, group_bill_pdf, totals
++from tests.long_bill_samples import accounts, generation_bill_pdf, group_bill_pdf, totals
 +from tests.test_branch import CONSENT, make_worker
 +
 +
@@ -1989,12 +2705,200 @@ index 0000000..6fd4b27
 +    assert fields["amount_due"].value == "800.50" and fields["amount_due"].page == 1 and not conflicts
 +    no_due = group_rows([_seg("大工业用电", .05, .05, .3, .06), _seg("本期电费 800.50元", .05, .2, .95, .21)])
 +    assert CommercialIndustrialPlugin().extract(no_due, "t")[0]["amount_due"].value is None   # 无截止日期不推定
++
++
++# ---------- 5. 其他模板：按用电类别分类、户名折行、受电点写法、定比电表、功率因数 ----------
++
++FORMULA = "3.工商业电费=市场化购电电费+输配电费+系统运行费+政府性基金及附加;居民电费=目录电费+政府性基金及附加;农业电费=目录电费+政府性基金及附加。"
++
++
++def _header(category):
++    return [_seg(f"用电类别 {category} 电压等级 交流380V", .05, .05, .9, .06),
++            _seg("本期电量 100千瓦时 本期电费 60.00元 交费截止日期 2024-11-30", .05, .2, .95, .21),
++            _seg(FORMULA, .05, .9, .95, .91)]
++
++
++@pytest.mark.parametrize("category,code", [("农业排灌", "agriculture"), ("农业生产", "agriculture"),
++                                           ("商业", "commercial_industrial"), ("非居民照明", "commercial_industrial"),
++                                           ("乡村居民生活用电", "residential")])
++def test_usage_category_decides_type(category, code):
++    from app import pipeline
++    from app.billtypes.base import category_code, usage_category
++    rows = group_rows(_header(category))
++    assert category_code(usage_category(rows)) == code
++    plugin, _ = pipeline.detect_type(rows)
++    assert plugin and plugin.code == code                                   # 备注里的电费公式不影响分类
++
++
++def test_boilerplate_does_not_classify():
++    from app.billtypes.base import detection_rows
++    rows = group_rows([_seg(FORMULA, .05, .9, .95, .91), _seg("电费=目录电费+政府性基金及附加", .05, .92, .95, .93)])
++    assert detection_rows(rows) == []
++
++
++def test_wrapped_account_name():
++    from app.billtypes.nonresidential import AgriculturalPlugin
++    rows = group_rows(_header("农业排灌") + [
++        _seg("示例村村民委员会", .12, .10, .30, .11), _seg("户名", .05, .108, .1, .118),
++        _seg("(一组排灌站1号)", .12, .116, .28, .126), _seg("用电地址 示例县示例镇", .40, .108, .7, .118)])
++    fields, _ = AgriculturalPlugin().extract(rows, "t")
++    assert fields["account_name"].value == "示例村村民委员会(一组排灌站1号)"
++    assert fields["amount_due"].value == "60.00" and fields["due_date"].value == "2024-11-30"
++
++
++def test_named_point_and_fixed_ratio_meter():
++    online = group_rows([
++        _seg("* 受电点:示例电子(中国)有限公司(电能表编号:100001、100002) 300.00元", .05, .1, .9, .11),
++        _seg("电能表编号:100001,电价:(两部制)(10kV)大工业", .05, .12, .9, .13),
++        _seg("* 受电点:受电点 2(电能表编号:100003、100003(定比0.2)) 50.00元", .05, .2, .9, .21),
++        _seg("┗电能表编号:100003(定比0.2),电价:(单一制)(<=1kV)商业非居民照明", .05, .22, .9, .23)])
++    b = parse_breakdown(online)
++    assert [p["name"] for p in b["points"]] == ["示例电子(中国)有限公司", "受电点 2"]
++    assert b["points"][1]["meters"] == ["100003", "100003(定比0.2)"]
++    assert {(m["no"], m["ratio"]) for m in b["meters"]} >= {("100003", "0.2")}
++    printed = group_rows([_seg("示例电子(中国)有限公司 (电能表编号:100001、100002)", .05, .1, .9, .11),
++                          _seg("受电点1(电能表编号:100003)", .05, .2, .9, .21)])
++    b = parse_breakdown(printed)
++    assert [p["name"] for p in b["points"]] == ["示例电子(中国)有限公司", "受电点 1"] and not b["has_amounts"]
++
++
++def test_multiple_power_factors_left_blank():
++    from app.billtypes.nonresidential import CommercialIndustrialPlugin
++    rows = group_rows(_header("商业") + [_seg("本期功率因数 0.85", .05, .3, .4, .31), _seg("本期功率因数 0.92", .05, .4, .4, .41)])
++    fields, conflicts = CommercialIndustrialPlugin().extract(rows, "t")
++    assert fields["power_factor"].value is None and "power_factor" not in conflicts
++
++
++# ---------- 6. 定比混合账单：分部分解读 ----------
++
++def _ratio_rows(online):
++    head = [_seg("工商业电费:(单一制)(<=1kV)商", .055, .334, .357, .343), _seg("56", .438, .338, .453, .348),
++            _seg("41.73", .616, .338, .653, .348), _seg("业非居民照明", .055, .346, .139, .356),
++            _seg("居民电费:(综合变)农村居民照明(<1kv)", .055, .596, .351, .605), _seg("225", .435, .596, .457, .605),
++            _seg("123.27", .609, .596, .653, .605)]
++    detail = [_seg("* 受电点:受电点1(电能表编号:100001、100001(定比0.2)) 165元", .05, .05, .9, .06, 2),
++              _seg("电能表编号:100001,电价:(综合变)农村居民照明(<1kv)", .05, .08, .9, .09, 2),
++              _seg("电量明细", .05, .11, .2, .12, 2),
++              _seg("正向有功(总) 11813.9 12094.92 1 281 0 0 -56 225", .05, .15, .9, .16, 2),
++              _seg("┗电能表编号:100001(定比0.2),电价:(单一制)(<=1kV)商业非居民照明", .05, .38, .9, .39, 2),
++              _seg("定比0.2 56", .05, .45, .9, .46, 2)]
++    if online:
++        detail.insert(4, _seg("小计: ¥123.27", .05, .35, .3, .36, 2))
++        detail.append(_seg("小计: ¥41.73", .05, .86, .3, .87, 2))
++    return group_rows(head + detail)
++
++
++@pytest.mark.parametrize("online", [True, False])
++def test_fixed_ratio_bill_split(online):
++    from app.billtypes.nonresidential import answer, parts_text, reading
++    b = parse_breakdown(_ratio_rows(online))
++    assert [(p["kind"], p["kwh"], p["fee"]) for p in b["parts"]] == [("工商业电费", "56", "41.73"), ("居民电费", "225", "123.27")]
++    assert b["parts"][0]["tariff"] == "(单一制)(<=1kV)商业非居民照明"
++    assert b["ratios"] == [{"ratio": "0.2", "kwh": "56"}]
++    assert [(m["ratio"], m["kwh"], m["fee"]) for m in b["meter_parts"]] == \
++        [(None, "225", "123.27" if online else None), ("0.2", "56", "41.73" if online else None)]
++    facts = {"total_kwh": {"label": "计费电量", "value": "281", "unit": "度", "state": "confirmed"},
++             "energy_fee": {"label": "本期电费", "value": "165", "unit": "元", "state": "confirmed"}}
++    text = parts_text(b, facts)
++    assert "电量合计与本期电量一致" in text and "电费合计与本期电费一致" in text
++    assert "281×0.2≈56" in text and "商业非居民照明电价" in text
++    assert breakdown_text(b, facts) is None                                  # 单受电点不再重复列受电点
++    labels = [d["label"] for d in reading("partial", facts, "commercial_industrial", None, b)["presentation"]["details"]]
++    assert "分类电费" in labels and "受电点分项" not in labels
++    assert "定比0.2" in answer("定比是什么意思", facts, b) and "定比" in answer("这块电能表怎么分的", facts, b)
++
++
++def test_fixed_ratio_same_category_print():
++    from app.billtypes.nonresidential import parts_text
++    rows = group_rows([
++        _seg("工商业电费:(单一制)(10kV)其它照明、(单一制)(", .055, .334, .357, .343), _seg("2922", .438, .338, .453, .348),
++        _seg("2084.34", .616, .338, .653, .348),
++        _seg("电能表编号:100002,电价:(单一制)(10kV)普通工业", .05, .40, .6, .41),
++        _seg("192.7201 208.6834 160 2554 368 0 -877 2045", .05, .42, .6, .43),
++        _seg("┗电能表编号:100002(定比0.3),电价:(单一制)(10kV)其它照明", .05, .50, .6, .51),
++        _seg("定比0.3 877", .05, .53, .6, .54),
++        _seg("受电点 1(电能表编号:100002、100002(定比0.3))", .05, .55, .6, .56)])
++    b = parse_breakdown(rows)
++    text = parts_text(b, {"total_kwh": {"value": "2922", "state": "confirmed"}})
++    assert "计费电量 2045 千瓦时" in text and "与本期电量一致" in text
++    assert "按其它照明电价计费，其余 2045 千瓦时按普通工业电价计费" in text and "打印版" in text
++
++
++# ---------- 7. 分布式发电结算账单（两端开放） ----------
++
++def _gen_rows(pdf: bytes, tmp_path):
++    path = tmp_path / "g.pdf"
++    path.write_bytes(pdf)
++    return group_rows(ocr.pdf_text_segments(path, 5))
++
++
++@pytest.mark.parametrize("printed", [False, True])
++def test_generation_fields_and_checks(tmp_path, printed):
++    from app import pipeline
++    from app.billtypes.generation import GenerationPlugin
++    from app.modules.reconcile.engine import assess
++    rows = _gen_rows(generation_bill_pdf(printed=printed, meters=2), tmp_path)
++    plugin, _ = pipeline.detect_type(rows)
++    assert plugin.code == "generation"
++    fields, conflicts = plugin.extract(rows, "pdf_text")
++    v = {k: f.value for k, f in fields.items()}
++    assert v["period"] == "2024-08-01至2024-08-31" and v["consumption_mode"] == "自发自用余电上网"
++    assert (v["generation_kwh"], v["grid_kwh"], v["settlement_amount"]) == ("3000", "1000", "931.00")
++    assert (v["grid_price"], v["grid_fee"]) == ("0.391", "391.00")
++    assert (v["subsidy_kwh"], v["subsidy_price"], v["subsidy_fee"]) == ("3000", "0.18", "540.00")
++    a = assess(GenerationPlugin(), fields, conflicts, 0.8)
++    assert a.status == "ok" and all(o.outcome == "passed" for *_, o in a.checks), a.checks
++    detail = plugin.breakdown(rows)
++    assert len(detail["lines"]) == 3 and detail["annual_kwh"] == "8000" and "降低12.5%" in detail["trend"]
++
++
++def test_generation_mismatch_and_zero_subsidy(tmp_path):
++    from app.billtypes.generation import GenerationPlugin, reading
++    from app.modules.reconcile.engine import assess
++    p = GenerationPlugin()
++    rows = _gen_rows(generation_bill_pdf(settlement="999.99"), tmp_path)
++    fields, conflicts = p.extract(rows, "pdf_text")
++    a = assess(p, fields, conflicts, 0.8)
++    failed = [o for rid, _, o in a.checks if o.outcome == "failed"]
++    assert len(failed) == 1 and "999.99" in failed[0].detail and a.states["settlement_amount"].state == "to_verify"
++
++    rows = _gen_rows(generation_bill_pdf(subsidy_price="0", meters=3), tmp_path)
++    fields, conflicts = p.extract(rows, "pdf_text")
++    a = assess(p, fields, conflicts, 0.8)
++    facts = {k: {"label": f.label, "value": f.value, "unit": f.unit, "state": a.states[k].state} for k, f in fields.items() if not f.sensitive}
++    r = reading(a.status, facts, p.breakdown(rows))
++    details = {d["label"]: d["text"] for d in r["presentation"]["details"]}
++    assert "补助电价为 0" in details["结算金额构成"] and "共 3 块发电计量表" in details["结算金额构成"]
++    assert "自发自用约 2000 度" in details["发电与上网"]
++    assert r["hero"]["fee_basis"] == "settlement_amount" and "amount_due" not in r["hero"]
++    assert "不是缴费账单" in r["summary"]
++
++
++def test_generation_open_on_both_channels(client):
++    r = client.post("/api/bills", files={"file": ("pv.pdf", generation_bill_pdf(), "application/pdf")})
++    assert r.status_code == 200, r.text
++    bid = r.json()["id"]
++    bill = client.get(f"/api/bills/{bid}").json()
++    assert bill["bill_type"] == "generation" and bill["status"] == "ok", bill.get("first_reading", {}).get("status_text")
++    assert bill["first_reading"]["hero"]["settlement_amount"]["value"] == "931.00"
++    reply = client.post(f"/api/bills/{bid}/chat", json={"message": "结算金额是怎么算出来的？"}).json()
++    assert "上网电费 391" in reply["content"] and "发电补助 540" in reply["content"]
++    reply = client.post(f"/api/bills/{bid}/chat", json={"message": "发电补助是多少"}).json()
++    assert "540" in reply["content"] and "0.18" in reply["content"]
++
++    staff = make_worker("gen.branch", "光伏厅")
++    r = staff.post("/api/branch/services", files={"file": ("pv.pdf", generation_bill_pdf(printed=True), "application/pdf")}, data=CONSENT)
++    assert r.status_code == 200, r.text
++    sid = r.json()["id"]
++    bill = staff.get(f"/api/branch/services/{sid}").json()["bill"]
++    assert bill["bill_type"] == "generation" and bill["status"] == "ok"
++    staff.post(f"/api/branch/services/{sid}/finish", json={"status": "aborted"})
 diff --git a/backend/tests/test_long_bills_real.py b/backend/tests/test_long_bills_real.py
 new file mode 100644
-index 0000000..81a408d
+index 0000000..f829a70
 --- /dev/null
 +++ b/backend/tests/test_long_bills_real.py
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,171 @@
 +"""长账单真实样本回归（多受电点非居民账单、集团户账单，线上版与打印版）。
 +
 +真实账单含户名、户号、地址，不随代码提交：把样本放在一个目录里（文件名含“集团户线上版”“集团户打印版”
@@ -2002,6 +2906,7 @@ index 0000000..81a408d
 +不依赖真实样本的同类回归见 test_long_bills.py（合成的脱敏样本）。
 +"""
 +import os
++from decimal import Decimal
 +from pathlib import Path
 +
 +import pytest
@@ -2094,6 +2999,77 @@ index 0000000..81a408d
 +        breakdown = bill.extra["breakdown"]
 +        assert len(breakdown["points"]) == 2
 +        assert breakdown["has_amounts"] == (version == "线上版")
++
++
++# 其他模板（农业、含定比、市场化零售、代购、充电桩）：样本文件名含下列字样即可
++TEMPLATES = [
++    # (文件名字样, 类型, 电量, 本期电费, 应缴, 截止日期, 功率因数)
++    ("低压农业", "agriculture", "42", "21", "21.00", "2024-11-30", None),
++    ("高压农业", "agriculture", "317", "300.91", "300.91", "2024-11-11", "0.17"),
++    ("含定比", "commercial_industrial", "281", "165", "165.00", "2024-11-30", None),
++    ("市场化零售", "commercial_industrial", "598251", "425803.92", "425803.92", "2024-11-21", None),
++    ("代购", "commercial_industrial", "2922", "2084.34", "2084.34", "2024-11-21", "0.9"),
++    ("充电桩", "residential", "802", "304", None, "2024-11-30", None),
++]
++
++
++RATIOS = {"含定比": "0.2", "代购": "0.3"}
++
++
++@real_only
++@pytest.mark.parametrize("version", ["线上版", "打印版"])
++@pytest.mark.parametrize("word,code,kwh,fee,due,due_date,pf", TEMPLATES, ids=[t[0] for t in TEMPLATES])
++def test_other_templates(version, word, code, kwh, fee, due, due_date, pf):
++    staff = make_worker(f"tpl.{word}.{version}", "模板厅")
++    r = staff.post("/api/branch/services", files={"file": ("t.pdf", _find(word, version), "application/pdf")}, data=CONSENT)
++    assert r.status_code == 200, r.text
++    sid = r.json()["id"]
++    try:
++        bill = staff.get(f"/api/branch/services/{sid}").json()["bill"]
++        assert bill["bill_type"] == code, bill.get("error")
++        fields = {f["key"]: f["value"] for f in bill["fields"]}
++        assert fields["period"] == "2024-10-01至2024-10-31"
++        assert fields["total_kwh"] == kwh and fields["energy_fee"] == fee
++        assert fields["due_date"] == due_date
++        if due and "amount_due" in fields:
++            assert fields["amount_due"] == due
++        if code != "residential":
++            assert fields.get("power_factor") == pf
++        # 备注里“居民电费=…;农业电费=…”的公式不应影响分类，户名、地址折行要拼完整
++        assert fields.get("account_name") and fields.get("address")
++        if word in RATIOS:                                   # 定比账单分部分说明，合计与本期电量、电费核对
++            details = {d["label"]: d["text"] for d in bill["first_reading"]["presentation"]["details"]}
++            assert f"“定比{RATIOS[word]}”" in details["分类电费"] and "与本期电量一致" in details["分类电费"]
++            assert ("电费合计与本期电费一致" in details["分类电费"]) == (version == "线上版" or word == "含定比")
++            assert "受电点分项" not in details
++    finally:
++        _finish(staff, sid)
++
++
++GENERATION = [
++    # (文件名字样, 账期, 发电量, 上网电量, 结算金额, 上网电费, 发电补助)
++    ("分布式自然人", "2023-12-01至2023-12-31", "267", "235", "139.95", "91.89", "48.06"),
++    ("分布式非自然人", "2024-08-01至2024-08-31", "33544", "290", "14201.87", "113.39", "14088.48"),
++    ("分布式绿电", "2024-09-01至2024-09-30", "101273", "7064", "2762.02", "2762.02", "0"),
++]
++
++
++@real_only
++@pytest.mark.parametrize("version", ["线上版", "打印版"])
++@pytest.mark.parametrize("word,period,gen,grid,total,grid_fee,subsidy", GENERATION, ids=[g[0] for g in GENERATION])
++def test_generation_bills(client, version, word, period, gen, grid, total, grid_fee, subsidy):
++    r = client.post("/api/bills", files={"file": ("pv.pdf", _find(word, version), "application/pdf")})
++    assert r.status_code == 200, r.text
++    bill = client.get(f"/api/bills/{r.json()['id']}").json()
++    assert bill["bill_type"] == "generation" and bill["status"] == "ok", bill["first_reading"].get("status_text")
++    fields = {f["key"]: f["value"] for f in bill["fields"]}
++    assert fields["period"] == period
++    assert (fields["generation_kwh"], fields["grid_kwh"], fields["settlement_amount"]) == (gen, grid, total)
++    assert Decimal(fields["grid_fee"]) == Decimal(grid_fee) and Decimal(fields["subsidy_fee"]) == Decimal(subsidy)
++    assert fields["account_name"] and fields["address"]
++    details = {d["label"]: d["text"] for d in bill["first_reading"]["presentation"]["details"]}
++    assert f"合计即结算金额 {total} 元" in details["结算金额构成"] and "累计上网电量" in details["电量分析"]
++    assert ("补助电价为 0" in details["结算金额构成"]) == (word == "分布式绿电")
 diff --git a/backend/tests/test_security_fixes.py b/backend/tests/test_security_fixes.py
 new file mode 100644
 index 0000000..e71f44c
@@ -2235,6 +3211,26 @@ index 8f0c925..90b1185 100644
  BA_UPLOADS_PER_SESSION_PER_DAY,20,<class 'int'>
  BA_RETENTION_DAYS,7,<class 'int'>
  BA_OCR_ENGINE,auto,<class 'str'>
+diff --git "a/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\241\271\347\233\256\345\274\200\345\217\221\350\257\264\346\230\216V1.0.md" "b/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\241\271\347\233\256\345\274\200\345\217\221\350\257\264\346\230\216V1.0.md"
+index 7bc4b4d..5529d12 100644
+--- "a/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\241\271\347\233\256\345\274\200\345\217\221\350\257\264\346\230\216V1.0.md"
++++ "b/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\241\271\347\233\256\345\274\200\345\217\221\350\257\264\346\230\216V1.0.md"
+@@ -276,7 +276,14 @@ PostgreSQL 使用 SKIP LOCKED 方式认领任务，处理异常按 job_max_attem
+ 
+ 演示版（单文件 HTML）内置三份脱敏示例：eval/make_unified_samples.py 从真实样本替换户号、户名、地址、供电单位、打印人和电能表编号，删除水印与二维码后生成 eval/samples/demo_unified_*.pdf，再由 eval/export_demo.py 导出为演示数据；上传文件名含“阶梯跨档”“低保”“五保”“业务变更”时打开对应示例，演示版的解读与修正试算由 frontend/src/demo 下的前端实现与正式版保持一致（frontend/e2e/unified_demo.py 验证）。脱敏示例的回归测试始终运行。
+ 
+-真实样本含客户信息，不随代码提交；回归测试 backend/tests/test_unified_residential.py 读取环境变量 BA_REAL_SAMPLES 指定的样本目录，未设置时跳过。农业、工商业、集团户、分布式光伏、充电桩的新版账单尚未适配。
++真实样本含客户信息，不随代码提交；回归测试 backend/tests/test_unified_residential.py 读取环境变量 BA_REAL_SAMPLES 指定的样本目录，未设置时跳过。其他网上国网版式（线上版、打印版）的适配如下，回归见 backend/tests/test_long_bills.py（虚构样本，始终运行）与 test_long_bills_real.py（真实样本，按文件名字样匹配）：
++
++- 分类：按表头“用电类别”判断居民、农业、工商业；备注里固定印的“工商业电费=…;居民电费=…;农业电费=…”公式不参与分类。充电桩账单（居民用电类别）按居民账单解读。
++- 表头：户名、用电地址折行时按版面拼接；多受电点账单各台区功率因数不同时不取单一功率因数。
++- 受电点：支持“受电点:受电点1(…)”“受电点1(…)”和以户名命名的受电点；线上版带小计，打印版只列电能表。
++- 定比混合账单：电能表标注“定比x”时，线上版按计量点给出计费电量和电费小计，打印版按账单概况的用电类别（居民电费、工商业电费）给出，核对合计与本期电量、本期电费，并说明比例拆分。
++- 集团户：仅营业厅开放；解读以第 1 页集团汇总为准，子户明细按 PDF 表格线解析，户数、电量、电费三项合计核对通过后才开放子户查询，明细加密保存、不进入模型提示词。
++- 分布式发电（光伏、绿电）结算账单：类型 generation，居民端、营业厅两端开放。取发电户号、发电量、上网电量、结算金额和明细表中的上网电费、发电补助（多块发电计量表时合计），核对“电量×电价=电费”“上网电费+发电补助=结算金额”；结算金额是应结算给发电户的金额，页面主金额显示为“结算金额”，不显示应缴。不判断上网电价、补助标准是否适用。
+ 
+ ## 6 计算口径与输入约束
+ 
 diff --git a/eval/run_eval.py b/eval/run_eval.py
 index 76f5f3d..d505f94 100644
 --- a/eval/run_eval.py
@@ -2248,6 +3244,15 @@ index 76f5f3d..d505f94 100644
          if ocr.pdf_has_text(segs):
              return segs, "pdf_text"
          import pymupdf, tempfile
+diff --git "a/eval/samples/docs/\345\261\205\346\260\221\347\224\265\344\273\267\351\200\232\347\237\245\357\274\210\347\244\272\344\276\213\357\274\211.docx" "b/eval/samples/docs/\345\261\205\346\260\221\347\224\265\344\273\267\351\200\232\347\237\245\357\274\210\347\244\272\344\276\213\357\274\211.docx"
+index e83341a..a70b3d3 100644
+Binary files "a/eval/samples/docs/\345\261\205\346\260\221\347\224\265\344\273\267\351\200\232\347\237\245\357\274\210\347\244\272\344\276\213\357\274\211.docx" and "b/eval/samples/docs/\345\261\205\346\260\221\347\224\265\344\273\267\351\200\232\347\237\245\357\274\210\347\244\272\344\276\213\357\274\211.docx" differ
+diff --git "a/eval/samples/docs/\345\261\205\346\260\221\347\224\265\344\273\267\351\200\232\347\237\245\357\274\210\347\244\272\344\276\213\357\274\211.pdf" "b/eval/samples/docs/\345\261\205\346\260\221\347\224\265\344\273\267\351\200\232\347\237\245\357\274\210\347\244\272\344\276\213\357\274\211.pdf"
+index 9cc6f7d..cf4d991 100644
+Binary files "a/eval/samples/docs/\345\261\205\346\260\221\347\224\265\344\273\267\351\200\232\347\237\245\357\274\210\347\244\272\344\276\213\357\274\211.pdf" and "b/eval/samples/docs/\345\261\205\346\260\221\347\224\265\344\273\267\351\200\232\347\237\245\357\274\210\347\244\272\344\276\213\357\274\211.pdf" differ
+diff --git "a/eval/samples/docs/\350\247\243\350\257\273\350\257\235\346\234\257\345\256\232\347\211\210\357\274\210\347\244\272\344\276\213\357\274\211.docx" "b/eval/samples/docs/\350\247\243\350\257\273\350\257\235\346\234\257\345\256\232\347\211\210\357\274\210\347\244\272\344\276\213\357\274\211.docx"
+index 2a50be6..767b3a3 100644
+Binary files "a/eval/samples/docs/\350\247\243\350\257\273\350\257\235\346\234\257\345\256\232\347\211\210\357\274\210\347\244\272\344\276\213\357\274\211.docx" and "b/eval/samples/docs/\350\247\243\350\257\273\350\257\235\346\234\257\345\256\232\347\211\210\357\274\210\347\244\272\344\276\213\357\274\211.docx" differ
 diff --git a/frontend/src/api.real.js b/frontend/src/api.real.js
 index 874c49f..4e8b38c 100644
 --- a/frontend/src/api.real.js
@@ -2331,6 +3336,19 @@ index 0000000..af72fdf
 +  finally { busy.value = false }
 +}
 +</script>
+diff --git a/frontend/src/components/SupportedBillTypes.vue b/frontend/src/components/SupportedBillTypes.vue
+index 180a082..503754a 100644
+--- a/frontend/src/components/SupportedBillTypes.vue
++++ b/frontend/src/components/SupportedBillTypes.vue
+@@ -25,7 +25,7 @@ const types = [
+   { label: '居民', icon: House, available: true },
+   { label: '农业', icon: Sprout, available: false },
+   { label: '工商业', icon: Factory, available: false },
+-  { label: '光伏', icon: SolarPanel, available: false },
++  { label: '光伏', icon: SolarPanel, available: true },
+   { label: '其他绿电', icon: Leaf, available: false },
+ ]
+ </script>
 diff --git a/frontend/src/demo/mockApi.js b/frontend/src/demo/mockApi.js
 index d9e933b..9b240fa 100644
 --- a/frontend/src/demo/mockApi.js
@@ -2343,6 +3361,64 @@ index d9e933b..9b240fa 100644
  export async function branchAsk(id, message) { return answer(branchActive(id).billId, message) }
  const BRANCH_RECORD_KEY = 'bill-assistant-demo-branch-records-v1'
  function savedBranchRows() { try { const r = JSON.parse(localStorage.getItem(BRANCH_RECORD_KEY) || '[]'); return Array.isArray(r) ? r : [] } catch { return [] } }
+diff --git a/frontend/src/feeBasis.js b/frontend/src/feeBasis.js
+index 8d41a2b..82838e9 100644
+--- a/frontend/src/feeBasis.js
++++ b/frontend/src/feeBasis.js
+@@ -1,5 +1,6 @@
+ // 页面主金额的口径：账单列有“应缴金额”时取应缴；国网新版统一账单不列应缴、欠费、余额，
+-// 合计即“本期电费”，主金额取本期电费。两种口径都只展示原件或修正后试算的数字，不推断缴费状态。
++// 合计即“本期电费”，主金额取本期电费；分布式发电结算单的主金额是“结算金额”（应结算给发电户，不是应缴）。
++// 各口径都只展示原件或修正后试算的数字，不推断缴费状态。
+ const GOOD = ['confirmed', 'user_confirmed']
+ 
+ export function feeBasisKey(fields = {}, hero = {}) {
+@@ -13,11 +14,11 @@ export function feeHero(fields = {}, hero = {}) {
+   const fromHero = hero?.[key] && GOOD.includes(hero[key].state) ? hero[key] : null
+   const pending = field?.source === 'calculation_pending'
+   const calculated = pending || field?.source === 'calculated'
+-  const name = key === 'energy_fee' ? '本期电费' : '应缴'
++  const name = { energy_fee: '本期电费', settlement_amount: '结算金额' }[key] || '应缴'
+   return {
+     key,
+     name,
+-    label: calculated ? '修正后试算（元）' : key === 'energy_fee' ? '本期电费（元）' : '账单应缴（元）',
++    label: calculated ? '修正后试算（元）' : key === 'energy_fee' ? '本期电费（元）' : key === 'settlement_amount' ? '结算金额（元）' : '账单应缴（元）',
+     value: pending ? '待补全' : fromHero?.value ?? field?.value ?? '待核对',
+     hasValue: !pending && (!!fromHero || field?.value != null),
+     provisional: !fromHero && field?.value != null,
+diff --git a/frontend/src/views/BillView.vue b/frontend/src/views/BillView.vue
+index 6dfed88..ca968ee 100644
+--- a/frontend/src/views/BillView.vue
++++ b/frontend/src/views/BillView.vue
+@@ -54,7 +54,7 @@
+       
+       <p v-if="pending.length" class="rounded-xl bg-paper px-4 py-3 text-sm">请先对照原件核对标记项；只有原件模糊、裁切或缺页时才需补传。未列出的可选信息不影响查看已确认部分，您可稍后从“我的账单”继续。</p>
+       <MobileReview :relation-issues="failedChecks.length > 0" ref="mobileReview" :fields="bill.fields || []" :pending="pending" :purged="bill.purged" :busy="!!saving" :error="saveError" :save-field="save" @locate="locate" />
+-      <p v-if="isNonresident" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">{{ bill.bill_type === 'agriculture' ? '农业' : '工商业' }}账单试用：识别信息、费用构成和适用政策需人工核实，不能作为缴费依据。</p>
++      <p v-if="isGeneration" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">分布式发电结算账单：结算金额是供电公司应结算给发电户的上网电费和发电补助，不是应缴电费；上网电价、补助标准以并网协议和正式文件为准。</p><p v-else-if="isNonresident" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">{{ bill.bill_type === 'agriculture' ? '农业' : '工商业' }}账单试用：识别信息、费用构成和适用政策需人工核实，不能作为缴费依据。</p>
+       </div>
+       <section class="bill-overview">
+         <p v-if="inlineEditing" class="inline-correction-hint">点击虚线框里的数字修改，保存后重新核验</p>
+@@ -63,7 +63,7 @@
+         <p v-if="headline.pending" class="bill-fee-components">原件{{ headline.name }} {{ headline.original }} 元，补全明细后重算。</p>
+         <p v-if="headline.key === 'amount_due' && good('energy_fee')" class="bill-fee-components">本期电费 <InlineCorrection :field="good('energy_fee')" :editing="inlineEditing" :save-field="saveCorrection" /><template v-if="overviewBalance"> − 预存抵扣 <InlineCorrection :field="overviewBalance" :editing="inlineEditing" :save-field="saveCorrection" /></template></p>
+         <p v-else-if="headline.key === 'energy_fee' && good('due_date')" class="bill-fee-components">交费截止日期 {{ good('due_date').value }}</p>
+-        <div class="bill-metrics"><div><p>本期电量</p><b>{{ kwh || '待核对' }}</b><span v-if="kwh"> 度</span></div><div><p>{{ isNonresident ? '功率因数' : '平均电价' }}</p><b>{{ isNonresident ? (good('power_factor')?.value ?? '待核对') : (avgPrice || '待核对') }}</b><span v-if="!isNonresident && avgPrice"> 元/度</span></div></div>
++        <div class="bill-metrics"><template v-if="isGeneration"><div><p>上网电量</p><b>{{ good('grid_kwh')?.value ?? '待核对' }}</b><span v-if="good('grid_kwh')"> 度</span></div><div><p>发电量</p><b>{{ good('generation_kwh')?.value ?? '待核对' }}</b><span v-if="good('generation_kwh')"> 度</span></div></template><template v-else><div><p>本期电量</p><b>{{ kwh || '待核对' }}</b><span v-if="kwh"> 度</span></div><div><p>{{ isNonresident ? '功率因数' : '平均电价' }}</p><b>{{ isNonresident ? (good('power_factor')?.value ?? '待核对') : (avgPrice || '待核对') }}</b><span v-if="!isNonresident && avgPrice"> 元/度</span></div></template></div>
+         <DayNightBar :editing="inlineEditing" :fields="fieldMap" :save-field="saveCorrection" v-if="showPeakValley" :peak="peakValley[0]" :valley="peakValley[1]" :total="kwh != null ? Number(kwh) : undefined" />
+         <div class="bill-overview-note"><p>解读结果不代表缴费状态，缴费与业务办理请以网上国网或营业厅为准。</p></div>
+         <div v-if="!pending.length || editableFields.length" class="bill-overview-actions"><button type="button" v-if="!pending.length" class="bill-read-more" @click="showReading">查看解读详情<ArrowDown :size="16" /></button><button type="button" v-if="editableFields.length" class="correction-action" :class="{ 'correction-action-done': inlineEditing }" :disabled="bill.purged" @click="startCorrection"><Check v-if="inlineEditing" :size="16" aria-hidden="true" /><Pencil v-else :size="15" aria-hidden="true" />{{ inlineEditing ? '完成修正' : '修正数字' }}</button><button @click="locate(headline.key)"><Maximize2 :size="16" />核对原件</button><router-link to="/">重新上传</router-link></div>
+@@ -232,7 +232,8 @@ async function saveCorrection(key, value) { bill.value = await correctField(prop
+ 
+ 
+ const GOOD = ['confirmed', 'user_confirmed']
+-const isNonresident = computed(() => ['agriculture', 'commercial_industrial'].includes(bill.value?.bill_type))
++const isNonresident = computed(() => ['agriculture', 'commercial_industrial', 'generation'].includes(bill.value?.bill_type))
++const isGeneration = computed(() => bill.value?.bill_type === 'generation')
+ const reading = computed(() => bill.value?.first_reading || { sections: [] })
+ provide('billPolicy', computed(() => reading.value.policy || null))
+ const hero = computed(() => reading.value.hero || {})
 diff --git a/frontend/src/views/admin/AdminIssuesView.vue b/frontend/src/views/admin/AdminIssuesView.vue
 index 4769575..fc1adb3 100644
 --- a/frontend/src/views/admin/AdminIssuesView.vue
@@ -2380,7 +3456,7 @@ index 4769575..fc1adb3 100644
  async function handle(f, action) { try { await adminHandleFeedback(f.id, action); showToast('已更新'); loadFeedback() } catch (e) { showToast(e.message) } }
  async function toFaq(f) { await handle(f, 'faq'); router.push({ path: '/admin/knowledge-content', query: { kind: 'faq', question: f.question || '' } }) }
 diff --git a/frontend/src/views/staff/StaffWorkbench.vue b/frontend/src/views/staff/StaffWorkbench.vue
-index 105a65d..64e8f95 100644
+index 105a65d..a3d43a9 100644
 --- a/frontend/src/views/staff/StaffWorkbench.vue
 +++ b/frontend/src/views/staff/StaffWorkbench.vue
 @@ -11,7 +11,7 @@
@@ -2388,7 +3464,7 @@ index 105a65d..64e8f95 100644
        <p v-if="pending.length" class="rounded-xl bg-paper px-4 py-3 text-sm">请先对照原件修正标记项；现场能重拍时重新上传。只有客户缺少完整页面或清晰原件且无法当场补齐时，才以“账单资料不完整”结束。</p>
        <MobileReview :relation-issues="failedChecks.length > 0" :key="serviceId" ref="mobileReview" :fields="bill.fields || []" :pending="pending" :purged="bill.purged" :busy="saving" :error="reviewError" :save-field="saveReviewField" :reupload-fn="returnToUpload" @locate="locate" />
 -      <p v-if="isNonresident" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">{{ bill.bill_type === 'agriculture' ? '农业' : '工商业' }}账单试用：识别信息、费用构成和适用政策需人工核实，不能作为缴费依据。<template v-if="bill.first_reading?.policy"> 已匹配政策：{{ bill.first_reading.policy.name }}。</template></p>
-+      <p v-if="isGroup" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">集团户账单试用：解读以第 1 页集团汇总为准；子户明细只在营业厅查询核对，不发送给智能问答模型，不能作为缴费依据。</p><p v-else-if="isNonresident" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">{{ bill.bill_type === 'agriculture' ? '农业' : '工商业' }}账单试用：识别信息、费用构成和适用政策需人工核实，不能作为缴费依据。<template v-if="bill.first_reading?.policy"> 已匹配政策：{{ bill.first_reading.policy.name }}。</template></p>
++      <p v-if="isGeneration" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">分布式发电结算账单：结算金额是供电公司应结算给发电户的上网电费和发电补助，不是应缴电费；上网电价、补助标准以并网协议和正式文件为准。</p><p v-else-if="isGroup" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">集团户账单试用：解读以第 1 页集团汇总为准；子户明细只在营业厅查询核对，不发送给智能问答模型，不能作为缴费依据。</p><p v-else-if="isNonresident" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">{{ bill.bill_type === 'agriculture' ? '农业' : '工商业' }}账单试用：识别信息、费用构成和适用政策需人工核实，不能作为缴费依据。<template v-if="bill.first_reading?.policy"> 已匹配政策：{{ bill.first_reading.policy.name }}。</template></p>
        </div>
        <section class="bill-overview">
          <p v-if="inlineEditing" class="inline-correction-hint">点击虚线框里的数字修改，保存后重新核验</p>
@@ -2397,7 +3473,7 @@ index 105a65d..64e8f95 100644
          <p v-if="headline.key === 'amount_due' && good('energy_fee')" class="bill-fee-components">本期电费 <InlineCorrection :field="good('energy_fee')" :editing="inlineEditing" :save-field="saveCorrection" /><template v-if="overviewBalance"> − 预存抵扣 <InlineCorrection :field="overviewBalance" :editing="inlineEditing" :save-field="saveCorrection" /></template></p>
          <p v-else-if="headline.key === 'energy_fee' && good('due_date')" class="bill-fee-components">交费截止日期 {{ good('due_date').value }}</p>
 -        <div class="bill-metrics"><div><p>本期电量</p><b>{{ good('total_kwh')?.value || '待核对' }}</b><span v-if="good('total_kwh')"> 度</span></div><div><p>{{ isNonresident ? '功率因数' : '平均电价' }}</p><b>{{ isNonresident ? (good('power_factor')?.value ?? '待核对') : (avgPrice || '待核对') }}</b><span v-if="!isNonresident && avgPrice"> 元/度</span></div></div>
-+        <div class="bill-metrics"><div><p>本期电量</p><b>{{ good('total_kwh')?.value || '待核对' }}</b><span v-if="good('total_kwh')"> 度</span></div><div><template v-if="isGroup"><p>总户数</p><b>{{ good('account_count')?.value ?? '待核对' }}</b><span v-if="good('account_count')"> 户</span></template><template v-else><p>{{ isNonresident ? '功率因数' : '平均电价' }}</p><b>{{ isNonresident ? (good('power_factor')?.value ?? '待核对') : (avgPrice || '待核对') }}</b><span v-if="!isNonresident && avgPrice"> 元/度</span></template></div></div>
++        <div class="bill-metrics"><template v-if="isGeneration"><div><p>上网电量</p><b>{{ good('grid_kwh')?.value ?? '待核对' }}</b><span v-if="good('grid_kwh')"> 度</span></div><div><p>发电量</p><b>{{ good('generation_kwh')?.value ?? '待核对' }}</b><span v-if="good('generation_kwh')"> 度</span></div></template><template v-else><div><p>本期电量</p><b>{{ good('total_kwh')?.value || '待核对' }}</b><span v-if="good('total_kwh')"> 度</span></div><div><template v-if="isGroup"><p>总户数</p><b>{{ good('account_count')?.value ?? '待核对' }}</b><span v-if="good('account_count')"> 户</span></template><template v-else><p>{{ isNonresident ? '功率因数' : '平均电价' }}</p><b>{{ isNonresident ? (good('power_factor')?.value ?? '待核对') : (avgPrice || '待核对') }}</b><span v-if="!isNonresident && avgPrice"> 元/度</span></template></div></template></div>
          <DayNightBar :editing="inlineEditing" :fields="fieldMap" :save-field="saveCorrection" v-if="showPeakValley" :peak="peakValley[0]" :valley="peakValley[1]" :total="good('total_kwh') ? Number(good('total_kwh').value) : undefined" />
          <div class="bill-overview-note"><p>解读结果不代表缴费状态，缴费与业务办理请以网上国网或营业厅为准。</p></div>
          <div v-if="!pending.length || editable.length" class="bill-overview-actions"><button type="button" v-if="!pending.length" class="bill-read-more" @click="chatPanel?.showIntro()">查看解读详情<ArrowDown :size="16" /></button><button type="button" v-if="editable.length" class="correction-action" :class="{ 'correction-action-done': inlineEditing }" :disabled="bill.purged || saving" @click="startCorrection"><Check v-if="inlineEditing" :size="16" aria-hidden="true" /><Pencil v-else :size="15" aria-hidden="true" />{{ inlineEditing ? '完成修正' : '修正数字' }}</button><button @click="locate(headline.key)"><Maximize2 :size="16" />核对原件</button><button type="button" :disabled="saving || chatState.pending" @click="returnToUpload">重新上传</button></div>
@@ -2417,13 +3493,14 @@ index 105a65d..64e8f95 100644
  import {computed,nextTick,onBeforeUnmount,onMounted,provide,reactive,ref,watch} from 'vue'
  import {useRouter} from 'vue-router'
  import {ChevronDown,ArrowDown,Check,Pencil,ArrowRight,Camera,MapPin,Maximize2,FileText,FileUp,Folder,Image as ImageIcon,Maximize,MessageSquare,Search,Send,Sun,Upload,UserRound,Zap} from 'lucide-vue-next'
-@@ -146,7 +148,8 @@ function handleResize() {
+@@ -146,7 +148,9 @@ function handleResize() {
  
  const finishLabels={completed:'完成服务',incomplete_bill:'账单资料不完整',transferred:'转办（95598 / 工单）',aborted:'中止服务'}
  let timer
 -const isNonresident=computed(()=>['agriculture','commercial_industrial'].includes(bill.value?.bill_type))
 +const isGroup=computed(()=>bill.value?.bill_type==='group')
-+const isNonresident=computed(()=>['agriculture','commercial_industrial','group'].includes(bill.value?.bill_type))
++const isNonresident=computed(()=>['agriculture','commercial_industrial','group','generation'].includes(bill.value?.bill_type))
++const isGeneration=computed(()=>bill.value?.bill_type==='generation')
  const fieldMap=computed(()=>effectiveFieldMap(bill.value))
  const headline=computed(()=>feeHero(fieldMap.value, bill.value?.first_reading?.hero || {}))
  const showTierProgress=computed(()=>{const progress=bill.value?.first_reading?.presentation?.annual_progress;return !isNonresident.value && !pending.value.length && progress?.annual!=null && !!progress.bounds})
