@@ -1,5 +1,5 @@
 diff --git a/backend/app/api/admin_manage.py b/backend/app/api/admin_manage.py
-index 0c505c3..6707f99 100644
+index 0c505c3..ef0cb90 100644
 --- a/backend/app/api/admin_manage.py
 +++ b/backend/app/api/admin_manage.py
 @@ -1,7 +1,7 @@
@@ -37,19 +37,31 @@ index 0c505c3..6707f99 100644
      return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
  
  
-@@ -712,6 +709,7 @@ ACTION_NAMES = {
+@@ -711,7 +708,8 @@ ACTION_NAMES = {
+     "branch_outlet_update": "修改营业厅机构", "branch_login": "营业厅登录", "branch_logout": "营业厅退出",
      "branch_login_failed": "营业厅登录失败", "branch_service_create": "开始营业厅服务",
      "branch_service_finish": "结束营业厅服务", "branch_bill_replace": "营业厅重新上传账单", "branch_field_correct": "营业厅修正字段",
-     "branch_record_view": "查看服务记录", "branch_record_original_view": "查看服务原件",
+-    "branch_record_view": "查看服务记录", "branch_record_original_view": "查看服务原件",
++    "branch_record_view": "查看服务记录", "branch_group_lookup": "查询集团户子户", "branch_record_original_view": "查看服务原件",
 +    "branch_record_admin_view": "后台查看服务记录", "branch_record_admin_original_view": "后台查看服务原件",
      "branch_worker_create": "新建营业厅人员", "branch_worker_update": "修改营业厅人员",
      "branch_worker_password_reset": "重置营业厅人员密码", "branch_service_admin_abort": "中止营业厅服务",
  }
 diff --git a/backend/app/api/bills.py b/backend/app/api/bills.py
-index b8c3f61..418fe29 100644
+index b8c3f61..1f513ab 100644
 --- a/backend/app/api/bills.py
 +++ b/backend/app/api/bills.py
-@@ -115,18 +115,19 @@ def accepted_notice_versions(db: Session) -> set[str]:
+@@ -72,6 +72,9 @@ def _serialize(db: Session, bill: Bill, *, internal=False) -> dict:
+         } for f in bill.fields],
+         "checks": [{"rule": c.rule, "name": c.name, "outcome": "inconclusive" if c.outcome == "policy_pending" else c.outcome, "detail": "现有资料暂无法解释该项电价规则，可继续查看已确认的电量和费用。" if c.outcome == "policy_pending" else c.detail, "fields": c.fields or []} for c in bill.checks],
+         "first_reading": reading,
++        # 集团户明细的非敏感汇总（核对结果、户数统计），只给营业厅端；明细本身经子户查询接口按需取
++        "group": {k: v for k, v in ((bill.extra or {}).get("group") or {}).items() if k not in ("accounts_enc", "parse")}
++                 if internal and bill.bill_type == "group" else None,
+         "messages": [{"id": m.id, "role": m.role, "content": m.content, "feedback": m.feedback, "citations": _citations(m, internal=internal)} for m in bill.messages],
+     }
+ 
+@@ -115,18 +118,19 @@ def accepted_notice_versions(db: Session) -> set[str]:
      return set(get_settings().notice_legacy_versions) | notice_versions(db)
  
  
@@ -72,7 +84,7 @@ index b8c3f61..418fe29 100644
                        notice_version: str | None = Form(default=None), user: User = Depends(current_user),
                        db: Session = Depends(get_db)):
      s = get_settings()
-@@ -136,7 +137,7 @@ async def upload_bill(file: UploadFile | None = File(default=None), files: list[
+@@ -136,14 +140,14 @@ async def upload_bill(file: UploadFile | None = File(default=None), files: list[
      n = db.scalar(select(func.count()).select_from(Bill).where(Bill.user_id == user.id, Bill.created_at >= since))
      if n >= s.uploads_per_session_per_day:
          raise HTTPException(429, "今天上传次数较多，请明天再试")
@@ -81,8 +93,16 @@ index b8c3f61..418fe29 100644
      bill = Bill(user_id=user.id, file_kind="image", channel="resident",
                  expires_at=datetime.now(timezone.utc) + timedelta(days=s.retention_days),
                  extra={"notice_version": notice_version, "notice_version_submitted_at": datetime.now(timezone.utc).isoformat() if notice_version else None})
+     db.add(bill)
+     db.flush()
+     try:
+-        bill.file_kind, bill.page_count = save_upload(bill.id, data)
++        bill.file_kind, bill.page_count = save_upload(bill.id, data, "resident")
+     except UploadRejected as e:
+         db.delete(bill)
+         raise HTTPException(400, str(e))
 diff --git a/backend/app/api/branch.py b/backend/app/api/branch.py
-index 27d0f4b..364a5bd 100644
+index 27d0f4b..1032a5e 100644
 --- a/backend/app/api/branch.py
 +++ b/backend/app/api/branch.py
 @@ -147,7 +147,7 @@ def active_service(u: BranchWorker = Depends(worker), db: Session = Depends(get_
@@ -94,7 +114,7 @@ index 27d0f4b..364a5bd 100644
                           consent_method: str = Form(default=""), consent_confirmed: bool = Form(default=False),
                           u: BranchWorker = Depends(worker), db: Session = Depends(get_db)):
      if consent_method not in CONSENT_METHODS or not consent_confirmed:
-@@ -158,7 +158,7 @@ async def create_service(file: UploadFile | None = File(default=None), files: li
+@@ -158,13 +158,13 @@ async def create_service(file: UploadFile | None = File(default=None), files: li
      if existing:
          raise HTTPException(409, "请先完成当前服务")
      settings = get_settings()
@@ -103,6 +123,13 @@ index 27d0f4b..364a5bd 100644
      bill = Bill(user_id=None, file_kind="image", channel="branch", extra={"channel": "branch"},
                  expires_at=datetime.now(timezone.utc) + timedelta(days=settings.retention_days))
      db.add(bill)
+     db.flush()
+     try:
+-        bill.file_kind, bill.page_count = save_upload(bill.id, data)
++        bill.file_kind, bill.page_count = save_upload(bill.id, data, "branch")
+     except UploadRejected as exc:
+         raise HTTPException(400, str(exc))
+     now = datetime.now(timezone.utc)
 @@ -181,7 +181,7 @@ async def create_service(file: UploadFile | None = File(default=None), files: li
  
  
@@ -121,7 +148,44 @@ index 27d0f4b..364a5bd 100644
      settings = get_settings()
      bill = Bill(user_id=None, file_kind="image", channel="branch",
                  extra={"channel": "branch", "replaces_bill_id": service.bill_id},
-@@ -503,12 +503,15 @@ def admin_record(service_id: str, admin=Depends(A.require_role("viewer")), db: S
+@@ -201,7 +201,7 @@ async def replace_bill(service_id: str, file: UploadFile | None = File(default=N
+     db.add(bill)
+     db.flush()
+     try:
+-        bill.file_kind, bill.page_count = save_upload(bill.id, data)
++        bill.file_kind, bill.page_count = save_upload(bill.id, data, "branch")
+     except UploadRejected as exc:
+         raise HTTPException(400, str(exc))
+     service.bill_id = bill.id
+@@ -245,6 +245,27 @@ def get_page(service_id: str, page: int, u: BranchWorker = Depends(worker), db:
+     return _page_response(active_bill(db, service_id, u), page)
+ 
+ 
++@router.get("/services/{service_id}/group-accounts")
++def group_accounts(service_id: str, q: str = "", kind: str = "search", u: BranchWorker = Depends(worker),
++                   db: Session = Depends(get_db)):
++    """集团户子户查询：按户号（4~16 位数字）或地址关键词，或按零电量、退补、电量不一致、电费排名列出。
++    只在明细通过合计核对后开放；返回的户号、地址已脱敏，最多 20 条；每次查询记审计日志（不记查询内容）。"""
++    from app.billtypes import group
++    bill = active_bill(db, service_id, u)
++    if bill.bill_type != group.CODE:
++        raise HTTPException(400, "这份账单不是集团户账单")
++    if kind not in ("search", *group.KINDS):
++        raise HTTPException(400, "查询类型不正确")
++    info = (bill.extra or {}).get("group") or {}
++    if bill.purged_at is not None or not info.get("accounts_enc"):
++        raise HTTPException(410, "原件已按留存期限删除，子户明细不再保留")
++    if not info.get("ok"):
++        raise HTTPException(409, "子户明细未通过合计核对，暂不提供查询，请对照原件明细页")
++    total, rows = group.search(group.reveal_accounts(info) or [], q[:40], kind)
++    A.audit(db, u.username, "branch_group_lookup", service_id, {"kind": kind, "hits": total})
++    return {"total": total, "items": rows}
++
++
+ @router.patch("/services/{service_id}/fields")
+ def correct(service_id: str, body: Correction, u: BranchWorker = Depends(worker), db: Session = Depends(get_db)):
+     from app.modules.recognize.validation import validate_value
+@@ -503,12 +524,15 @@ def admin_record(service_id: str, admin=Depends(A.require_role("viewer")), db: S
  
  
  @admin_router.get("/records/{service_id}/pages/{page}")
@@ -139,11 +203,630 @@ index 27d0f4b..364a5bd 100644
  
  
  @admin_router.post("/records/{service_id}/abort")
+diff --git a/backend/app/billtypes/group.py b/backend/app/billtypes/group.py
+new file mode 100644
+index 0000000..d3168f9
+--- /dev/null
++++ b/backend/app/billtypes/group.py
+@@ -0,0 +1,469 @@
++"""集团户电费账单（网上国网线上版、打印版版式相同）。只在营业厅渠道开放。
++
++版式：第 1 页为集团汇总（集团户编号、名称、总户数、本期电量、本期电费、用能分析），
++随后是“电量明细列表”和“电费明细列表”两张子户明细表，页数随子户数增长（约每页 10 户）。
++
++- 解读只用第 1 页汇总；子户明细按列位置解析成结构化数据，供工作人员按户号、地址查询。
++- 明细解析结果须通过三项核对（户数、电量合计、电费合计）才开放查询，避免错位数据被当作结论。
++- 明细含大量子户户号、户名和地址：加密保存，原件到期删除时一并删除；只由程序查表回答，
++  绝不放进发给模型的提示词。
++"""
++from __future__ import annotations
++
++import json
++import re
++from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
++
++from app.billtypes.base import BillTypePlugin, FieldSpec
++from app.modules.recognize.extract import extract_labeled, extract_period_column, extract_wrapped
++
++CODE = "group"
++
++FIELD_SPECS = [
++    FieldSpec("account_no", "集团户编号", "基本信息", [r"集团户编号"], "digits", sensitive=True),
++    FieldSpec("account_name", "集团户名称", "基本信息", [r"集团户名称"], "text", sensitive=True),
++    FieldSpec("address", "用电地址", "基本信息", [r"用电地址"], "address", sensitive=True),
++    FieldSpec("period", "账单周期", "基本信息", [r"账单周期"], "period", core=True),
++    FieldSpec("account_count", "总户数", "基本信息", [r"总户数"], unit="户", core=True),
++    FieldSpec("total_kwh", "本期电量", "电量", [r"本期电量"], unit="度", core=True),
++    FieldSpec("energy_fee", "本期电费", "电费", [r"本期电费"], unit="元", core=True),
++    FieldSpec("avg_price", "平均电价", "电价", [r"平均电价为", r"均电价为"], unit="元/度"),
++]
++
++# 两张明细表的列（从左到右）。列边界取自 PDF 表格线，不用固定坐标；列数不符的页不解析。
++KWH_COLUMNS = ["seq", "account_no", "name", "meter_no", "prev", "curr", "multiplier",
++               "transformer_loss", "line_loss", "refund", "kwh", "note"]
++FEE_COLUMNS = ["seq", "account_no", "name", "supply_unit", "address", "fee", "pf_fee", "capacity_fee", "note"]
++KWH_NUMBERS = ("prev", "curr", "multiplier", "transformer_loss", "line_loss", "refund", "kwh")
++FEE_NUMBERS = ("fee", "pf_fee", "capacity_fee")
++RECORD_TEXT = ("account_no", "name", "supply_unit", "address", "note")   # 合并单元格：整条记录一个值
++TABLE_RIGHT = 0.66                       # 第 1 页右侧为“用能分析”栏，不属于明细表
++KWH_HEADING, FEE_HEADING = "电量明细列表", "电费明细列表"
++LIST_END = re.compile(r"^备注[:：]")
++
++class GroupPlugin(BillTypePlugin):
++    code = CODE
++    name = "集团户电费账单"
++    field_specs = FIELD_SPECS
++    rules = []
++
++    def detect(self, rows):
++        text = "\n".join(row.text for row in rows[:80])
++        return 0.95 if "集团户编号" in text and re.search(r"总户数|电量明细列表", text) else 0.0
++
++    def extract(self, rows, source):
++        first = [row for row in rows if row.page == 1]
++        fields, conflicts = extract_labeled(first, self.field_specs, source)
++        for key, label in (("address", r"用电地址"),):
++            spec = next(s for s in self.field_specs if s.key == key)
++            wrapped = extract_wrapped(first, spec, label, source, stop_labels=r"总户数|销账顺序")
++            if wrapped is not None:
++                fields[key] = wrapped
++                conflicts.pop(key, None)
++        period = extract_period_column(first, next(s for s in self.field_specs if s.key == "period"), source)
++        if period is not None:
++            fields["period"] = period
++            conflicts.pop("period", None)
++        return fields, conflicts
++
++    def analysis(self, rows) -> list[str]:
++        """第 1 页右栏“用能分析”中的环比变化（电量、户数、平均电价），只取数字结论。"""
++        text = "".join(seg.text for row in rows if row.page == 1 for seg in row.segments
++                       if seg.bbox[0] > TABLE_RIGHT and not re.fullmatch(r"\s*[a-z]+\d*\s*", seg.text))
++        text = re.sub(r"\s+", "", text)
++        out = []
++        if m := re.search(r"电量为\d+千瓦时[,，]较上期[^)）]*[)）]环比(增加|减少)([\d.]+%)", text):
++            out.append(f"本期电量环比{m.group(1)}{m.group(2)}")
++        if m := re.search(r"总户数为\d+户[,，]较上期[^)）]*[)）](增加|减少)(\d+)户", text):
++            out.append(f"总户数较上期{m.group(1)}{m.group(2)}户")
++        if m := re.search(r"平均电价为[\d.]+元/千瓦时[,，]较上期[^)）]*[)）](增加|减少)([\d.]+)元/千瓦时", text):
++            out.append(f"平均电价较上期{m.group(1)}{m.group(2)}元/度")
++        return out
++
++    def tables(self, rows, pdf_path=None):
++        if pdf_path is None:
++            return None
++        g = lambda seg: seg.page + (seg.bbox[1] + seg.bbox[3]) / 2
++        segs = [seg for row in rows for seg in row.segments]
++        kwh_at = min((g(x) for x in segs if x.text.strip() == KWH_HEADING), default=None)
++        fee_at = min((g(x) for x in segs if x.text.strip() == FEE_HEADING), default=None)
++        if kwh_at is None or fee_at is None or fee_at <= kwh_at:
++            return None
++        end = min((g(x) for x in segs if g(x) > fee_at and LIST_END.match(x.text.strip()) and x.bbox[0] < 0.1), default=10_000)
++        return parse_tables(pdf_path, kwh_at, fee_at, end)
++
++
++# ---------------- 明细表解析 ----------------
++
++def _number(text: str | None) -> Decimal | None:
++    if not text:
++        return None
++    try:
++        return Decimal(text.replace(",", ""))
++    except InvalidOperation:
++        return None
++
++
++def _page_grid(page) -> list[tuple[float, set[int]]]:
++    """表格横线：[(纵坐标, 这条线覆盖的列起点集合)]，坐标按页面归一化。
++    每条横线在 PDF 里按列分段画出；合并单元格处缺少对应列的线段。"""
++    w, h = page.rect.width, page.rect.height
++    lines: dict[float, set[float]] = {}
++    for drawing in page.get_drawings():
++        for item in drawing["items"]:
++            if item[0] != "l":
++                continue
++            a, b = item[1], item[2]
++            if abs(a.y - b.y) > 0.5 or not 0 < a.y < h or min(a.x, b.x) / w >= TABLE_RIGHT:
++                continue
++            y = round(a.y / h, 3)
++            key = next((k for k in lines if abs(k - y) <= 0.002), y)
++            lines.setdefault(key, set()).add(round(min(a.x, b.x) / w, 3))
++    return sorted(lines.items())
++
++
++def _chars(page) -> list[tuple[float, float, float, str]]:
++    """(x 中心, y 中心, 字高, 字符)，坐标归一化。按字符取值：一个文字块可能跨两列（如地址末尾紧接电费）。"""
++    w, h = page.rect.width, page.rect.height
++    out = []
++    for block in page.get_text("rawdict")["blocks"]:
++        for line in block.get("lines", []):
++            if abs(line["dir"][1]) > 0.01:          # 斜排的水印（如工号水印）
++                continue
++            for span in line["spans"]:
++                if span.get("alpha", 255) < 128:    # 半透明水印
++                    continue
++                for ch in span["chars"]:
++                    x0, y0, x1, y1 = ch["bbox"]
++                    if ch["c"].strip():
++                        out.append(((x0 + x1) / 2 / w, (y0 + y1) / 2 / h, (y1 - y0) / h, ch["c"]))
++    return out
++
++
++def _cell_text(chars) -> str:
++    """单元格内按行从上到下、行内从左到右拼接（折行的户名、地址、长数字）。"""
++    if not chars:
++        return ""
++    chars = sorted(chars, key=lambda c: c[1])
++    lines, current = [], [chars[0]]
++    for c in chars[1:]:
++        if abs(c[1] - current[-1][1]) <= c[2] * 0.5:
++            current.append(c)
++        else:
++            lines.append(current)
++            current = [c]
++    lines.append(current)
++    return "".join("".join(c[3] for c in sorted(line, key=lambda c: c[0])) for line in lines)
++
++
++def _page_records(page, page_no: int, lo: float, hi: float, cuts=()) -> tuple[list[dict], list[dict]]:
++    """解析一页中纵坐标在 (lo, hi) 内的表格行，返回 (电量表记录, 电费表记录)。
++
++    - 完整横线（覆盖全部列）给出列边界：12 列为电量表，9 列为电费表。
++    - 覆盖“序号”列的横线是记录分界；只覆盖部分列的横线分出子行（多表计、多示数）。
++      户号、户名、地址等合并单元格的文字可能跨过子行线，按整条记录拼接；数值按子行取。
++    - 跨页的记录在新页顶部没有上框线，记为续行（top=True），合并时接到上一页的最后一条记录。
++    - 最后一条线是表格下框线，其下为页脚（“第 N 页，共 M 页”），不取。
++    cuts：本页内表格标题的位置，标题行不属于任何记录。"""
++    lines = [(y, sorted(xs)) for y, xs in _page_grid(page) if lo < y < hi]
++    if not lines:
++        return [], []
++    left = min(xs[0] for _, xs in lines)
++    # 完整横线：从“序号”列起、列数为 12（电量表）或 9（电费表）。子行线从中间某列起，列数可能恰好也是 9。
++    is_full = lambda xs: xs is not None and xs != "cut" and abs(xs[0] - left) < 0.005 and len(xs) in (len(KWH_COLUMNS), len(FEE_COLUMNS))
++    full = [(y, xs) for y, xs in lines if is_full(xs)]
++    if not full:
++        return [], []
++    chars = [c for c in _chars(page) if c[0] < TABLE_RIGHT]
++    marks = sorted([(lo, None), *lines, *((y, "cut") for y in cuts if lo < y < hi)], key=lambda m: m[0])
++    kwh, fee = [], []
++    record, starts = None, None
++    for (top, xs), (bottom, _) in zip(marks, marks[1:]):
++        if xs == "cut":
++            record, starts = None, None
++            continue
++        if is_full(xs):
++            starts = xs
++        current = starts or next((f for y, f in full if y > top), None)
++        if current is None:
++            continue
++        columns, target = (KWH_COLUMNS, kwh) if len(current) == len(KWH_COLUMNS) else (FEE_COLUMNS, fee)
++        bounds = list(zip(current, current[1:] + [TABLE_RIGHT]))
++        band = [c for c in chars if top < c[1] < bottom]
++        if not band:
++            continue
++        cells = {name: _cell_text([c for c in band if a <= c[0] < b]) for name, (a, b) in zip(columns, bounds)}
++        if "序号" in cells["seq"] or "明细列表" in "".join(cells.values()):
++            record = None                         # 表头行、表格标题
++            continue
++        boundary = xs is not None and abs(xs[0] - current[0]) < 0.005
++        if xs is None or boundary or record is None or record["columns"] is not columns:
++            if record is None and not boundary and xs is not None:
++                continue                          # 表头折行
++            record = {"columns": columns, "page": page_no, "top": xs is None, "rows": []}
++            target.append(record)
++        record["rows"].append(cells)
++    for r in kwh + fee:
++        r.pop("columns")
++        r["seq"] = "".join(row["seq"] for row in r["rows"])
++    return kwh, fee
++
++
++def _merge(records: list[dict], numbers) -> list[dict]:
++    """合成记录：合并单元格文字跨子行拼接，数值按子行取；跨页续行接到上一页最后一条记录。"""
++    merged: list[dict] = []
++    for r in records:
++        last = merged[-1] if merged else None
++        if r["top"] and last is not None:
++            # 续行可能重复上一条的序号（如“592”），也可能是序号所在的下半部分
++            if not r["seq"] or not last["seq"] or r["seq"] == last["seq"]:
++                rows = r["rows"]
++                if r["seq"] and r["seq"] == last["seq"]:
++                    # 续页重复了序号、户号等合并单元格内容，只取数值子行
++                    rows = [{**row, **{k: "" for k in ("seq", *RECORD_TEXT)}} for row in rows]
++                last["seq"] = last["seq"] or r["seq"]
++                last["rows"] += rows
++                continue
++        merged.append({"seq": r["seq"], "page": r["page"], "rows": list(r["rows"])})
++    out = []
++    for m in merged:
++        rec = {"seq": int(m["seq"]) if m["seq"].isdigit() else None, "page": m["page"]}
++        for k in RECORD_TEXT:
++            rec[k] = "".join(row.get(k, "") for row in m["rows"]) or None
++        rows = [row for row in m["rows"] if any(row.get(k) for k in numbers)]
++        bad = rec["seq"] is None
++        for key in numbers:
++            parsed = [_number(row.get(key)) for row in rows if row.get(key)]
++            bad |= any(v is None for v in parsed)
++            rec[key] = [v for v in parsed if v is not None]
++        rec["bad"] = bad
++        rec["sub_rows"] = rows
++        out.append(rec)
++    return out
++
++
++def _read_pages(doc, start: float, stop: float) -> list[dict]:
++    records = []
++    for page_no in range(int(start), min(int(stop), doc.page_count) + 1):
++        lo, hi = max(start - page_no, 0), min(stop - page_no, 1)
++        if hi > lo:
++            kwh, fee = _page_records(doc[page_no - 1], page_no, lo, hi)
++            records += kwh + fee
++    return records
++
++
++def _metered(row: dict) -> Decimal | None:
++    """一块表的抄见电量：(本期示数 − 上期示数) × 倍率，按表四舍五入到整度。"""
++    prev, curr, mult = _number(row.get("prev")), _number(row.get("curr")), _number(row.get("multiplier")) or Decimal(1)
++    if prev is None or curr is None:
++        return None
++    return ((curr - prev) * mult).quantize(Decimal(1), rounding=ROUND_HALF_UP)
++
++
++def parse_tables(pdf_path, kwh_at: float, fee_at: float, end: float) -> dict:
++    """kwh_at / fee_at / end：两张表标题和“备注”的位置（页码 + 页内纵坐标）。
++
++    子户电量按示数推算：Σ 抄见电量 + 变损 + 线损 + 退补。账单汇总的“本期电量”按这一口径合计；
++    “电量”列在部分多表计、分时计量子户上与示数推算值不同，单独记为 kwh_listed 并标出，供营业厅核对。"""
++    import pymupdf
++    with pymupdf.open(pdf_path) as doc:
++        kwh = _merge(_read_pages(doc, kwh_at, fee_at), KWH_NUMBERS)
++        fee = {r["seq"]: r for r in _merge(_read_pages(doc, fee_at, end), FEE_NUMBERS)}
++    accounts, mismatched, bad = [], 0, 0
++    one = lambda values: str(values[0]) if len(values) == 1 else None
++    total = lambda values: sum(values, Decimal(0))
++    for r in kwh:
++        f = fee.pop(r["seq"], None) or {}
++        if f and f.get("account_no") != r.get("account_no"):
++            mismatched += 1
++        metered = [_metered(row) for row in r["sub_rows"]]
++        bad += bool(r["bad"] or f.get("bad") or not f or None in metered or not metered)
++        derived = total([m for m in metered if m is not None]) + total(r["transformer_loss"]) + total(r["line_loss"]) + total(r["refund"])
++        listed = total(r["kwh"])
++        accounts.append({
++            "seq": r["seq"], "account_no": r.get("account_no"), "name": r.get("name") or f.get("name"),
++            "meters": [{"meter_no": row.get("meter_no") or None, "prev": row.get("prev") or None,
++                        "curr": row.get("curr") or None, "multiplier": row.get("multiplier") or None,
++                        "metered": str(m) if m is not None else None, "kwh_listed": row.get("kwh") or None}
++                       for row, m in zip(r["sub_rows"], metered)],
++            "transformer_loss": str(total(r["transformer_loss"])), "line_loss": str(total(r["line_loss"])),
++            "refund": str(total(r["refund"])), "kwh": str(derived), "kwh_listed": str(listed),
++            "kwh_differs": listed != derived,
++            "fee": one(f.get("fee") or []), "pf_fee": one(f.get("pf_fee") or []),
++            "capacity_fee": one(f.get("capacity_fee") or []),
++            "supply_unit": f.get("supply_unit"), "address": f.get("address"),
++            "kwh_page": r["page"], "fee_page": f.get("page")})
++    return {"accounts": accounts, "unmatched_fee_rows": len(fee), "mismatched": mismatched, "bad_rows": bad}
++
++
++def _sum(accounts, key) -> Decimal:
++    return sum((Decimal(a[key]) for a in accounts if a.get(key) is not None), Decimal(0))
++
++
++def verify(tables: dict | None, facts: dict) -> dict:
++    """核对：子户数 = 总户数；电量合计 = 本期电量；电费合计 = 本期电费；两表逐户对应、每格数值可读。
++    全部通过才开放子户查询，避免把错位的明细当作结论。"""
++    if not tables or not tables.get("accounts"):
++        return {"ok": False, "checks": [{"name": "明细表", "ok": False, "detail": "未能定位电量、电费明细表"}]}
++    accounts = tables["accounts"]
++
++    def fact(key):
++        f = facts.get(key) or {}
++        return Decimal(f["value"]) if f.get("value") is not None and f.get("state") in ("confirmed", "user_confirmed") else None
++
++    checks = []
++    for name, got, want, unit in (("子户数", Decimal(len(accounts)), fact("account_count"), "户"),
++                                  ("电量合计（按示数推算）", _sum(accounts, "kwh"), fact("total_kwh"), "度"),
++                                  ("电费合计", _sum(accounts, "fee"), fact("energy_fee"), "元")):
++        if want is None:
++            checks.append({"name": name, "ok": False, "detail": f"明细{name} {got}{unit}，汇总值待核对，暂不比较"})
++        else:
++            ok = got == want
++            checks.append({"name": name, "ok": ok, "detail": f"明细{name} {got}{unit}，" +
++                           ("与汇总一致" if ok else f"与汇总 {want}{unit} 不一致")})
++    if tables.get("mismatched") or tables.get("unmatched_fee_rows") or tables.get("bad_rows"):
++        checks.append({"name": "逐户对应", "ok": False,
++                       "detail": f"有 {tables.get('mismatched', 0) + tables.get('unmatched_fee_rows', 0) + tables.get('bad_rows', 0)} 行明细未能逐户对应或数值不可读"})
++    return {"ok": all(c["ok"] for c in checks), "checks": checks}
++
++
++def _nonzero(value) -> bool:
++    return value is not None and Decimal(value) != 0
++
++
++def summarize(tables: dict | None, facts: dict) -> dict:
++    """存入 bill.extra 的非敏感汇总（不含户号、户名、地址）。"""
++    result = verify(tables, facts)
++    accounts = (tables or {}).get("accounts") or []
++    return {**result, "accounts": len(accounts),
++            "zero_kwh": sum(1 for a in accounts if a.get("kwh") is not None and Decimal(a["kwh"]) == 0),
++            "refund": sum(1 for a in accounts if _nonzero(a.get("refund"))),
++            "kwh_differs": sum(1 for a in accounts if a.get("kwh_differs")),
++            "multi_meter": sum(1 for a in accounts if len(a.get("meters") or []) > 1)}
++
++
++def protect_accounts(tables: dict | None) -> str | None:
++    if not tables or not tables.get("accounts"):
++        return None
++    from app.modules.auth.crypto import encrypt
++    return encrypt(json.dumps(tables["accounts"], ensure_ascii=False))
++
++
++def reveal_accounts(group: dict | None) -> list[dict] | None:
++    if not group or not group.get("accounts_enc"):
++        return None
++    from app.modules.auth.crypto import decrypt
++    return json.loads(decrypt(group["accounts_enc"]))
++
++
++# ---------------- 查询与回答（只由程序查表，不经过模型） ----------------
++
++def masked(a: dict) -> dict:
++    """返回给营业厅页面的子户行：户号、地址脱敏，不含户名。"""
++    from app.modules.gateway.masking import mask_display
++    return {"seq": a["seq"], "account_no": mask_display("account_no", a.get("account_no")),
++            "address": mask_display("address", a.get("address")), "supply_unit": a.get("supply_unit"),
++            "kwh": a.get("kwh"), "kwh_listed": a.get("kwh_listed"), "kwh_differs": bool(a.get("kwh_differs")),
++            "fee": a.get("fee"), "pf_fee": a.get("pf_fee"), "capacity_fee": a.get("capacity_fee"),
++            "refund": a.get("refund"), "transformer_loss": a.get("transformer_loss"),
++            "meters": a.get("meters") or [], "kwh_page": a.get("kwh_page"), "fee_page": a.get("fee_page")}
++
++
++KINDS = {"zero": "本期电量为 0 的子户", "refund": "有退补电量的子户", "differs": "电量列与示数推算值不一致的子户",
++         "top": "本期电费最高的子户"}
++
++
++def search(accounts: list[dict], q: str = "", kind: str = "search", limit: int = 20) -> tuple[int, list[dict]]:
++    """kind：search 按户号（连续 4~16 位数字）或地址关键词；zero 电量为 0；refund 有退补；
++    differs 电量列与示数不一致；top 电费从高到低。"""
++    q = (q or "").strip()
++    if kind == "zero":
++        hits = [a for a in accounts if a.get("kwh") is not None and Decimal(a["kwh"]) == 0]
++    elif kind == "refund":
++        hits = [a for a in accounts if _nonzero(a.get("refund"))]
++    elif kind == "differs":
++        hits = [a for a in accounts if a.get("kwh_differs")]
++    elif kind == "top":
++        hits = sorted((a for a in accounts if a.get("fee") is not None), key=lambda a: Decimal(a["fee"]), reverse=True)
++    elif re.fullmatch(r"\d{4,16}", q):
++        hits = [a for a in accounts if q in (a.get("account_no") or "")]
++    elif len(q) >= 2:
++        hits = [a for a in accounts if q in (a.get("address") or "")]
++    else:
++        hits = []
++    return len(hits), [masked(a) for a in hits[:limit]]
++
++
++def _line(a: dict) -> str:
++    parts = [f"序号 {a['seq']}，户号 {a['account_no']}"]
++    if a.get("address"):
++        parts.append(f"地址 {a['address']}")
++    if a.get("kwh") is not None:
++        parts.append(f"电量 {a['kwh']} 度" + (f"（电量列为 {a['kwh_listed']} 度，与示数推算不一致）" if a.get("kwh_differs") else ""))
++    if a.get("fee") is not None:
++        parts.append(f"电费 {a['fee']} 元")
++    if _nonzero(a.get("refund")):
++        parts.append(f"退补 {a['refund']} 度")
++    parts.append(f"见原件第 {a['kwh_page']}、{a['fee_page']} 页")
++    return "，".join(parts)
++
++
++def answer(question: str, group: dict | None, purged: bool) -> str:
++    """集团户追问：只由程序查表回答，不经过模型。户号、地址在回答中脱敏。"""
++    if purged or not group or not group.get("accounts_enc"):
++        return "原件已按留存期限删除，子户明细不再保留；如需查询请重新上传账单。"
++    if not group.get("ok"):
++        return ("子户明细未通过合计核对（" + "；".join(c["detail"] for c in group.get("checks", []) if not c["ok"]) +
++                "），暂不提供子户查询，请对照原件明细页。")
++    accounts = reveal_accounts(group) or []
++    digits = re.findall(r"\d{4,16}", question)
++    if digits:
++        key = max(digits, key=len)
++        total, hits = search(accounts, key)
++        if not total:
++            return f"明细中没有户号包含 {key} 的子户。"
++        if total > 5:
++            return f"有 {total} 个子户的户号包含 {key}，请提供更完整的户号。"
++        return "\n".join(_line(h) for h in hits)
++    for kind, pattern in (("differs", r"不一致|对不上|异常"),
++                          ("zero", r"电量.{0,3}(?:为|是)?\s*0|零电量|没(?:有)?用电|不用电"),
++                          ("refund", r"退补"),
++                          ("top", r"最高|最多|最大|排名|前\s*\d*")):
++        if re.search(pattern, question):
++            total, hits = search(accounts, kind=kind, limit=10)
++            if not total:
++                return f"{KINDS[kind]}：无。"
++            more = f"（共 {total} 户，列出前 {len(hits)} 户，完整名单见子户查询）" if total > len(hits) else f"（共 {total} 户）"
++            return f"{KINDS[kind]}{more}：\n" + "\n".join(_line(h) for h in hits)
++    return ("这是集团户账单，汇总情况见上方解读。子户问题可以这样问：“户号 1234567890 的电费”（可只输后几位）"
++            "“哪些子户电量为 0”“哪些子户电量对不上”“电费最高的子户”。也可以在子户查询里按户号或地址检索。")
++
++
++# ---------------- 首次解读 ----------------
++
++def reading(status: str, facts: dict, group: dict | None) -> dict:
++    def good(k):
++        f = facts.get(k) or {}
++        return f if f.get("value") is not None and f.get("state") in ("confirmed", "user_confirmed") else None
++
++    vals = [f"{f['label']} {f['value']}{f.get('unit') or ''}" for k in
++            ("period", "account_count", "total_kwh", "energy_fee", "avg_price") if (f := good(k))]
++    details = [{"label": "集团汇总", "text": "；".join(vals) + "。" if vals else "汇总信息待核对。"}]
++    if group and group.get("analysis"):
++        details.append({"label": "用能分析", "text": "；".join(group["analysis"]) + "。"})
++    if group:
++        details.append({"label": "明细核对", "text": "；".join(c["detail"] for c in group.get("checks", [])) + "。"})
++        if group.get("ok"):
++            details.append({"label": "子户情况", "text": f"明细共 {group['accounts']} 户，其中本期电量为 0 的 {group['zero_kwh']} 户，"
++                                                     f"有退补电量的 {group['refund']} 户，电量列与示数推算值不一致的 {group.get('kwh_differs', 0)} 户"
++                                                     "（建议对照原件核对）。可在子户查询中按户号或地址检索。"})
++    count = good("account_count")
++    summary = "这是一份集团户电费账单" + (f"，共 {count['value']} 户" if count else "") + "。解读以第 1 页集团汇总为准；"
++    summary += "子户明细已通过合计核对，可按户号或地址查询。" if group and group.get("ok") else "子户明细未通过合计核对，暂不提供子户查询，请对照原件。"
++    return {"status": status, "status_text": "已提取集团户账单汇总；子户明细仅供营业厅查询核对。",
++            "summary": summary, "category": CODE, "category_name": "集团户",
++            "hero": {k: {"value": f["value"], "unit": f.get("unit"), "state": f["state"]} if (f := facts.get(k)) and f.get("value") is not None else None
++                     for k in ["period", "energy_fee", "due_date"]},
++            "calc": [], "sections": [],
++            "suggested_questions": ["哪些子户本期电量为 0？", "电费最高的子户有哪些？", "哪些子户电量对不上？"],
++            "presentation": {"details": details, "annual_progress": None}, "policy": None}
+diff --git a/backend/app/billtypes/nonresidential.py b/backend/app/billtypes/nonresidential.py
+index 90f87c7..7d66a4f 100644
+--- a/backend/app/billtypes/nonresidential.py
++++ b/backend/app/billtypes/nonresidential.py
+@@ -9,7 +9,7 @@ import re
+ from decimal import Decimal
+ 
+ from app.billtypes.base import BillTypePlugin, FieldSpec, Rule, RuleOutcome
+-from app.modules.recognize.extract import extract_labeled
++from app.modules.recognize.extract import extract_labeled, extract_period_column, extract_wrapped, summary_rows
+ 
+ _COMMON = [
+     FieldSpec('account_no', '户号', '基本信息', [r'户号', r'用户编号', r'客户编号'], 'digits', sensitive=True),
+@@ -61,11 +61,84 @@ def check_power_factor(fields):
+ 
+ class _NonResidential(BillTypePlugin):
+     field_specs = _COMMON
++
++    def breakdown(self, rows):
++        return parse_breakdown(rows)
+     rules = [Rule('nonresident_tou', '分时电量核对', check_period_components),
+              Rule('power_factor_range', '功率因数范围', check_power_factor)]
+ 
+     def extract(self, rows, source):
+-        return extract_labeled(rows, self.field_specs, source)
++        rows = summary_rows(rows)
++        fields, conflicts = extract_labeled(rows, self.field_specs, source)
++        # 用电地址常折成两行、标签垂直居中，逐行匹配会取到右侧栏目或截掉后半段，按版面重新取
++        spec = next(s for s in self.field_specs if s.key == 'address')
++        wrapped = extract_wrapped(rows, spec, r'用电地址', source)
++        if wrapped is not None:
++            fields['address'] = wrapped
++            conflicts.pop('address', None)
++        # 网上国网版式的账单周期起止日期竖排在标签下方，逐行匹配取不到
++        if fields['period'].value is None:
++            spec = next(s for s in self.field_specs if s.key == 'period')
++            column = extract_period_column(rows, spec, source)
++            if column is not None:
++                fields['period'] = column
++        return fields, conflicts
++
++
++_POINT = re.compile(r'(?:受电点\s*[:：]\s*)?(受电点\s*\d+)\s*[（(]\s*电能表编号\s*[:：]\s*([\d、,，\s]+?)\s*[)）]'
++                    r'(?:\s*(-?\d+(?:\.\d+)?)\s*元)?')
++_METER = re.compile(r'电能表编号\s*[:：]\s*(\d+)\s*[,，]\s*电价\s*[:：]\s*(\S+)')
++
++
++def parse_breakdown(rows):
++    """多受电点、多计量点账单的分项：受电点（含电能表）及其电费小计，计量点及其电价。
++
++    线上版“账单详情”每个受电点标题行带小计金额；打印版只列受电点和电能表，不含分项费用。
++    只有一个受电点、也没有计量点信息时返回 None。"""
++    points: dict[str, dict] = {}
++    meters: dict[str, str] = {}
++    for row in rows:
++        for m in _POINT.finditer(row.text):
++            name = re.sub(r'\s+', ' ', m.group(1)).replace('受电点', '受电点 ').replace('  ', ' ')
++            entry = points.setdefault(name, {'name': name, 'meters': [], 'amount': None})
++            for meter in re.findall(r'\d+', m.group(2)):
++                if meter not in entry['meters']:
++                    entry['meters'].append(meter)
++            if m.group(3) is not None:
++                entry['amount'] = str(Decimal(m.group(3)))
++        for m in _METER.finditer(row.text):
++            meters.setdefault(m.group(1), m.group(2))
++    if len(points) < 2 and len(meters) < 2:
++        return None
++    items = list(points.values())
++    has_amounts = bool(items) and all(p['amount'] is not None for p in items)
++    return {'points': items, 'meters': [{'no': no, 'tariff': tariff} for no, tariff in meters.items()],
++            'has_amounts': has_amounts,
++            'total': str(sum(Decimal(p['amount']) for p in items)) if has_amounts else None}
++
++
++def breakdown_text(breakdown, facts=None):
++    """首次解读和追问共用的受电点分项说明。"""
++    if not breakdown:
++        return None
++    parts = []
++    for p in breakdown['points']:
++        meters = f"（电能表 {'、'.join(p['meters'])}）" if p['meters'] else ''
++        parts.append(f"{p['name']}{meters}" + (f" {p['amount']} 元" if p['amount'] is not None else ''))
++    if not parts:
++        parts = [f"电能表 {m['no']}（{m['tariff']}）" for m in breakdown['meters']]
++    text = '；'.join(parts) + '。'
++    if breakdown['has_amounts']:
++        fee = (facts or {}).get('energy_fee') or {}
++        total = breakdown['total']
++        if fee.get('value') is not None and fee.get('state') in ('confirmed', 'user_confirmed'):
++            same = Decimal(fee['value']) == Decimal(total)
++            text += f"各受电点小计合计 {total} 元，" + ('与本期电费一致。' if same else f"与本期电费 {fee['value']} 元不一致，请核对原件。")
++        else:
++            text += f'各受电点小计合计 {total} 元。'
++    else:
++        text += '这份账单（打印版）不含各受电点的费用明细；如需查看，请使用网上国网导出的线上版账单。'
++    return text
+ 
+ 
+ class AgriculturalPlugin(_NonResidential):
+@@ -116,7 +189,7 @@ CATEGORY_NOTES = {
+ }
+ 
+ 
+-def reading(status, facts, category=None, policy=None):
++def reading(status, facts, category=None, policy=None, breakdown=None):
+     """非居民首次解读：只陈述字段，不使用居民阶梯、费率或示例结论。"""
+     def good(k):
+         f = facts.get(k) or {}
+@@ -128,6 +201,9 @@ def reading(status, facts, category=None, policy=None):
+         vals = [f"{f['label']} {f['value']}{f.get('unit') or ''}" for k in keys if (f := good(k))]
+         if vals:
+             groups.append({'label': title, 'text': '；'.join(vals) + '。'})
++    points = breakdown_text(breakdown, facts)
++    if points:
++        groups.append({'label': '受电点分项', 'text': points})
+     name = {'agriculture': '农业', 'commercial_industrial': '工商业'}.get(category, '非居民')
+     if policy:
+         policy_text = f"已匹配已发布的{name}电价政策“{policy['name']}”（{policy['effective_from']} 起），费用口径尚待业务校准，金额请以原件为准。"
+@@ -141,9 +217,12 @@ def reading(status, facts, category=None, policy=None):
+             'presentation': {'details': groups, 'annual_progress': None}, 'policy': policy}
+ 
+ 
+-def answer(question, facts):
++def answer(question, facts, breakdown=None):
+     """字段回显和通用定义；无类别政策时不猜标准和计算结果。"""
+     keys = []
++    if re.search(r'受电点|计量点|电能表|分表|哪块表', question):
++        points = breakdown_text(breakdown, facts)
++        return ('各受电点分项：' + points) if points else '这份账单未列出多个受电点或计量点的分项信息。'
+     if re.search(r'功率因数|力调', question):
+         keys = ['power_factor', 'power_factor_fee']
+         intro = '功率因数和调整电费的适用标准，需要依据该户实际情况及正式政策核实。'
 diff --git a/backend/app/core/config.py b/backend/app/core/config.py
-index 2ccc188..f9dddb5 100644
+index 2ccc188..937d642 100644
 --- a/backend/app/core/config.py
 +++ b/backend/app/core/config.py
-@@ -41,6 +41,11 @@ class Settings(BaseSettings):
+@@ -33,7 +33,10 @@ class Settings(BaseSettings):
+ 
+     # 上传限制
+     max_upload_mb: int = 15
+-    max_pdf_pages: int = 5
++    max_pdf_pages: int = 5                             # 无文字层（扫描件）PDF 的页数上限，也是单份账单的 OCR 页数上限
++    # 带文字层的电子账单（网上国网线上版、打印版）按渠道放宽总页数：集团户、多受电点账单常超过 5 页
++    max_pdf_pages_resident: int = 20
++    max_pdf_pages_branch: int = 300
+     uploads_per_session_per_day: int = 20
+     retention_days: int = 7                            # 原件保留天数（待业务确认）
+ 
+@@ -41,6 +44,11 @@ class Settings(BaseSettings):
      ocr_engine: str = "auto"                           # auto / paddle / tesseract / none
      min_confidence: float = 0.80                       # 低于该置信度的字段标“待核对”
      render_dpi: int = 200
@@ -155,6 +838,46 @@ index 2ccc188..f9dddb5 100644
  
      # 任务
      inline_jobs: bool = False                          # 测试时同步执行
+@@ -162,6 +170,9 @@ class Settings(BaseSettings):
+             return json.loads(v) if v.startswith("[") else [s.strip() for s in v.split(",") if s.strip()]
+         return v
+ 
++    def pdf_page_limit(self, channel: str) -> int:
++        return self.max_pdf_pages_branch if channel == "branch" else self.max_pdf_pages_resident
++
+     def channels_for_nonresidential(self) -> set[str]:
+         if self.nonresidential_channels is None:
+             return {"branch"} if self.env == "prod" else {"resident", "branch"}
+diff --git a/backend/app/modules/chat/orchestrator.py b/backend/app/modules/chat/orchestrator.py
+index 604a20f..2c57bed 100644
+--- a/backend/app/modules/chat/orchestrator.py
++++ b/backend/app/modules/chat/orchestrator.py
+@@ -83,6 +83,15 @@ def answer(db: Session, bill: Bill, message: str, session_id: str) -> ChatMessag
+         db.flush()
+         return msg
+ 
++    if bill.bill_type == "group":
++        # 集团户：子户明细只由程序查表回答，原始问题（可能含户号）不发给模型
++        if category == "超范围":
++            return reply(OUT_OF_SCOPE_REPLY, {"route": "out_of_scope"})
++        from app.billtypes import group
++        purged = bill.purged_at is not None or bill.expires_at <= datetime.now(timezone.utc)
++        return reply(group.answer(message.strip()[:500], (bill.extra or {}).get("group"), purged),
++                     {"route": "group_accounts", "citations": []})
++
+     from app.modules.content.faq import cited_answer, current_faq, model_choices
+     from app.modules.content.faq_match import select_faq
+     faq = current_faq(db) if category != "超范围" else None
+@@ -93,7 +102,8 @@ def answer(db: Session, bill: Bill, message: str, session_id: str) -> ChatMessag
+ 
+     if bill.bill_type in ('agriculture', 'commercial_industrial'):
+         from app.billtypes.nonresidential import answer as nonresidential_answer
+-        return reply(nonresidential_answer(masked_q, facts_of(bill)), {'route': 'nonresident_confirmed_fields', 'citations': []})
++        return reply(nonresidential_answer(masked_q, facts_of(bill), (bill.extra or {}).get('breakdown')),
++                     {'route': 'nonresident_confirmed_fields', 'citations': []})
+ 
+     if bill.purged_at is not None or bill.expires_at <= datetime.now(timezone.utc):
+         # Continue answering from retained, confirmed fields without sending user text
 diff --git a/backend/app/modules/jobs/queue.py b/backend/app/modules/jobs/queue.py
 index e6ba0bf..deb4ab6 100644
 --- a/backend/app/modules/jobs/queue.py
@@ -220,11 +943,184 @@ index e6ba0bf..deb4ab6 100644
  
  
  def progress_of(db: Session, bill_id: str) -> str | None:
+diff --git a/backend/app/modules/recognize/extract.py b/backend/app/modules/recognize/extract.py
+index 3b9c60f..73b8a77 100644
+--- a/backend/app/modules/recognize/extract.py
++++ b/backend/app/modules/recognize/extract.py
+@@ -70,3 +70,94 @@ def locate_value(rows: list[Row], value: str) -> tuple[int, tuple, float] | None
+                 bbox, conf = row.locate(m.start(), m.end())
+                 return row.page, bbox, conf
+     return None
++
++
++def extract_wrapped(rows: list[Row], spec: FieldSpec, label: str, source: str,
++                    stop_labels: str | None = None) -> ExtractedField | None:
++    """按版面取“标签 + 折行值”：账单表头的长地址、长户名常折成上下两行，标签在两行中间垂直居中。
++
++    取标签右侧、下一栏标签左侧，且纵向在标签附近（±1.6 行高）的文字块，按从上到下拼接。
++    标签可以单独成块（“用电地址”），也可以和第一行值粘在一起（“用电地址江苏省…”）。
++    """
++    from app.billtypes.base import HEADER_LABELS
++    stop = re.compile(rf"^(?:{stop_labels or HEADER_LABELS})")
++    head = re.compile(rf"^(?:{label})\s*[:：]?\s*")
++    for row in rows:
++        for seg in row.segments:
++            m = head.match(seg.text)
++            if not m:
++                continue
++            x0, y0, x1, y1 = seg.bbox
++            h = max(y1 - y0, 1e-6)
++            yc = (y0 + y1) / 2
++            rest = seg.text[m.end():]
++            # 粘连时按字符比例估算值的起点
++            value_x = x0 + (x1 - x0) * m.end() / max(len(seg.text), 1) if rest else x1
++            page_segs = [s for r in rows if r.page == row.page for s in r.segments]
++            near = [s for s in page_segs if s is not seg and abs((s.bbox[1] + s.bbox[3]) / 2 - yc) <= 1.6 * h]
++            right = min([s.bbox[0] for s in near if s.bbox[0] > value_x and stop.match(s.text)], default=value_x + 0.45)
++            parts = [s for s in near if value_x - 0.01 <= s.bbox[0] < right and not stop.match(s.text)]
++            pieces = ([(y0, x0, rest, seg)] if rest else []) + [(s.bbox[1], s.bbox[0], s.text, s) for s in parts]
++            if not pieces:
++                continue
++            pieces.sort(key=lambda p: (round(p[0], 3), p[1]))
++            used = [p[3] for p in pieces]
++            value = "".join(p[2] for p in pieces).strip()
++            if not value:
++                continue
++            f = empty_field(spec)
++            f.value = value
++            f.confidence = min(s.conf for s in used)
++            f.page = row.page
++            f.bbox = (min(s.bbox[0] for s in used), min(s.bbox[1] for s in used),
++                      max(s.bbox[2] for s in used), max(s.bbox[3] for s in used))
++            f.located, f.source, f.raw = True, source, seg.text + "".join(s.text for s in parts)
++            return f
++    return None
++
++
++DETAIL_HEADING = re.compile(r"^账单详情(?:\s|单位|$)")
++POINT_HEADING = re.compile(r"受电点\s*[:：]?\s*受电点\s*\d+")
++
++
++def summary_rows(rows: list[Row]) -> list[Row]:
++    """非居民多受电点账单的字段抽取只用账单概况部分。
++
++    线上版从“账单详情”标题起是各受电点、计量点明细，其中的同名项目（电量、单价、分项电费）
++    不能当作整张账单的数值。只有标题之后确实出现“受电点:受电点 N”时才截断：居民新版账单
++    也用“账单详情”作正文标题，不能截掉；打印版没有该标题，全部保留。"""
++    for index, row in enumerate(rows):
++        if DETAIL_HEADING.match(row.text.strip()):
++            if any(POINT_HEADING.search(r.text) for r in rows[index:]):
++                return rows[:index]
++            return rows
++    return rows
++
++
++_DATE = re.compile(r"^\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?$")
++
++
++def extract_period_column(rows: list[Row], spec: FieldSpec, source: str) -> ExtractedField | None:
++    """网上国网非居民、集团户账单的“账单周期”：起止日期竖排在标签正下方（起始日 / 至 / 截止日），
++    同一行里没有值，按行抽取取不到。取标签下方 0.08 页高内、水平与标签重叠的两个日期。"""
++    for row in rows:
++        for seg in row.segments:
++            if not re.fullmatch(r"账单周期\s*[:：]?", seg.text.strip()):
++                continue
++            x0, _, x1, y1 = seg.bbox
++            below = sorted((s for r in rows if r.page == row.page for s in r.segments
++                            if 0 <= s.bbox[1] - y1 <= 0.08 and s.bbox[0] < x1 + 0.02 and s.bbox[2] > x0 - 0.02),
++                           key=lambda s: s.bbox[1])
++            dates = [s for s in below if _DATE.match(s.text.strip())]
++            if len(dates) != 2 or not any(s.text.strip() == "至" for s in below):
++                continue
++            used = [seg, *dates]
++            f = empty_field(spec)
++            f.value = clean_value("period", f"{dates[0].text}至{dates[1].text}")
++            f.confidence = min(s.conf for s in used)
++            f.page = row.page
++            f.bbox = (min(s.bbox[0] for s in used), min(s.bbox[1] for s in used),
++                      max(s.bbox[2] for s in used), max(s.bbox[3] for s in used))
++            f.located, f.source, f.raw = True, source, " ".join(s.text for s in used)
++            return f
++    return None
+diff --git a/backend/app/modules/recognize/ocr.py b/backend/app/modules/recognize/ocr.py
+index 59ccd68..15aa21b 100644
+--- a/backend/app/modules/recognize/ocr.py
++++ b/backend/app/modules/recognize/ocr.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ import csv
+ import io
+ import logging
++import re
+ import shutil
+ import subprocess
+ from functools import lru_cache
+@@ -28,11 +29,33 @@ class OcrUnavailable(RuntimeError):
+ 
+ # ---------- PDF 文字层 ----------
+ 
+-def pdf_text_segments(pdf_path: Path, max_pages: int) -> list[Segment]:
++# 打印版文字层偶有小数点缺失：“294.1”成为相邻两词“294”“1”，间距约半个字高。
++# 只认“整数 + 整数”且间距很小的相邻词（表格列间距明显更大，带小数点的列不受影响）。
++_INT_TAIL = re.compile(r"(?<![\d.])\d+$")
++_INT_HEAD = re.compile(r"^\d+(?![\d.])")
++LOST_DECIMAL_GAP = 0.7      # 间距 / 字高
++SUSPECT_CONF = 0.5          # 低于 min_confidence，所在字段标“待核对”
++
++
++def lost_decimal_words(words) -> set[int]:
++    """返回疑似丢失小数点的词序号（words 为 pymupdf get_text("words") 的结果）。"""
++    hit: set[int] = set()
++    for i in range(len(words) - 1):
++        a, b = words[i], words[i + 1]
++        if a[5:7] != b[5:7] or not _INT_TAIL.search(a[4]) or not _INT_HEAD.match(b[4]):
++            continue
++        height = max(a[3] - a[1], 1e-6)
++        if 0 <= b[0] - a[2] <= LOST_DECIMAL_GAP * height:
++            hit.update((i, i + 1))
++    return hit
++
++
++def pdf_text_segments(pdf_path: Path, max_pages: int | None = None) -> list[Segment]:
++    """读取 PDF 文字层；max_pages 为 None 时读取全部页面（读文字很快，长 PDF 也只需一两秒）。"""
+     segs: list[Segment] = []
+     with pymupdf.open(pdf_path) as doc:
+         for pno, page in enumerate(doc):
+-            if pno >= max_pages:
++            if max_pages is not None and pno >= max_pages:
+                 break
+             w, h = page.rect.width, page.rect.height
+             textpage = page.get_textpage()
+@@ -41,10 +64,13 @@ def pdf_text_segments(pdf_path: Path, max_pages: int) -> list[Segment]:
+                        for block in textpage.extractDICT()["blocks"]
+                        for index, line in enumerate(block.get("lines", []))
+                        if abs(line["dir"][1]) > 0.05}
+-            for x0, y0, x1, y1, word, block_no, line_no, *_ in page.get_text("words", textpage=textpage):
++            words = page.get_text("words", textpage=textpage)
++            suspect = lost_decimal_words(words)
++            for index, (x0, y0, x1, y1, word, block_no, line_no, *_) in enumerate(words):
+                 if (block_no, line_no) in rotated:
+                     continue
+-                segs.append(Segment(word, (x0 / w, y0 / h, x1 / w, y1 / h), 1.0, pno + 1))
++                conf = SUSPECT_CONF if index in suspect else 1.0
++                segs.append(Segment(word, (x0 / w, y0 / h, x1 / w, y1 / h), conf, pno + 1))
+     return segs
+ 
+ 
 diff --git a/backend/app/modules/upload/service.py b/backend/app/modules/upload/service.py
-index 45b91d1..9e3d590 100644
+index 45b91d1..065a745 100644
 --- a/backend/app/modules/upload/service.py
 +++ b/backend/app/modules/upload/service.py
-@@ -33,13 +33,34 @@ def bill_dir(bill_id: str) -> Path:
+@@ -1,7 +1,9 @@
+ """上传：按文件头判断真实类型、限制大小与页数、转成统一的页面图片。"""
+ from __future__ import annotations
+ 
++import os
+ import shutil
++import tempfile
+ from pathlib import Path
+ 
+ import pymupdf
+@@ -33,21 +35,59 @@ def bill_dir(bill_id: str) -> Path:
      return get_settings().storage_dir / bill_id
  
  
@@ -259,21 +1155,52 @@ index 45b91d1..9e3d590 100644
      except Exception as e:
          raise UploadRejected("图片无法读取，请重新拍摄或截图") from e
  
-@@ -76,9 +97,12 @@ def save_upload(bill_id: str, data: bytes | list[bytes]) -> tuple[str, int]:
+ 
+-def save_upload(bill_id: str, data: bytes | list[bytes]) -> tuple[str, int]:
+-    """保存原件并生成页面图。返回 (file_kind, page_count)。
++def text_layer_pages(doc) -> int:
++    """有文字层的页数（网上国网导出的线上版、打印版均有；扫描件没有）。"""
++    return sum(1 for page in doc if len(page.get_text("text").strip()) >= 20)
++
++
++def check_pdf_pages(doc, channel: str) -> None:
++    """页数上限分两层：文件总页数按渠道放宽；无文字层的扫描页需要 OCR，仍按 max_pdf_pages 限制。"""
++    s = get_settings()
++    limit = s.pdf_page_limit(channel)
++    if doc.page_count > limit:
++        hint = "；集团户账单请到营业厅办理" if channel != "branch" else ""
++        raise UploadRejected(f"PDF 不能超过 {limit} 页{hint}")
++    if doc.page_count > s.max_pdf_pages and doc.page_count - text_layer_pages(doc) > s.max_pdf_pages:
++        raise UploadRejected(f"扫描件 PDF 不能超过 {s.max_pdf_pages} 页；请上传网上国网导出的电子账单，或分开拍照上传")
++
++
++def save_upload(bill_id: str, data: bytes | list[bytes], channel: str = "resident") -> tuple[str, int]:
++    """保存原件并检查。返回 (file_kind, page_count)。
+ 
+     data 可以是一份文件，或同一份账单的多张图片（按顺序作为第 1、2…页）；PDF 只能单独上传。
++    图片在上传时转成页面图；PDF 页面图在查看或 OCR 时按需生成（page_image），长 PDF 上传不再逐页渲染。
+     """
+     s = get_settings()
+     parts = data if isinstance(data, list) else [data]
+@@ -74,11 +114,12 @@ def save_upload(bill_id: str, data: bytes | list[bytes]) -> tuple[str, int]:
+             with doc:
+                 if doc.needs_pass:
                      raise UploadRejected("PDF 有密码保护，请导出无密码版本")
-                 if doc.page_count > s.max_pdf_pages:
-                     raise UploadRejected(f"PDF 不能超过 {s.max_pdf_pages} 页")
-+                # 先检查全部页面尺寸，再逐页渲染，避免异常页面占用内存
-+                zooms = [render_zoom(page.rect.width, page.rect.height) for page in doc]
-                 for i, page in enumerate(doc):
+-                if doc.page_count > s.max_pdf_pages:
+-                    raise UploadRejected(f"PDF 不能超过 {s.max_pdf_pages} 页")
+-                for i, page in enumerate(doc):
 -                    pix = page.get_pixmap(dpi=s.render_dpi)
-+                    pix = page.get_pixmap(matrix=pymupdf.Matrix(zooms[i], zooms[i]))
-                     pix.save(d / f"page-{i + 1}.png")
-+                    pix = None
+-                    pix.save(d / f"page-{i + 1}.png")
++                if doc.page_count < 1:
++                    raise UploadRejected("PDF 没有页面")
++                check_pdf_pages(doc, channel)
++                # 只检查页面尺寸，不渲染；异常尺寸在上传时即拒绝
++                for page in doc:
++                    render_zoom(page.rect.width, page.rect.height)
                  pages = doc.page_count
              get_storage().push(bill_id)
              return "pdf", pages
-@@ -91,7 +115,7 @@ def save_upload(bill_id: str, data: bytes | list[bytes]) -> tuple[str, int]:
+@@ -91,7 +132,7 @@ def save_upload(bill_id: str, data: bytes | list[bytes]) -> tuple[str, int]:
              _render_image(src, d / f"page-{i}.png")
          get_storage().push(bill_id)
          return "image", len(parts)
@@ -282,11 +1209,128 @@ index 45b91d1..9e3d590 100644
          shutil.rmtree(d, ignore_errors=True)
          raise
  
+@@ -100,19 +141,44 @@ def original_pdf(bill_id: str) -> Path:
+     return get_storage().pull(bill_id) / "original.pdf"
+ 
+ 
++def _render_pdf_page(src: Path, page: int, target: Path) -> None:
++    with pymupdf.open(src) as doc:
++        if not 1 <= page <= doc.page_count:
++            raise FileNotFoundError(target)
++        pg = doc[page - 1]
++        zoom = render_zoom(pg.rect.width, pg.rect.height)
++        pix = pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom))
++        # 先写临时文件再改名：同一页被并发请求时不会读到写了一半的图片
++        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}-", suffix=".png")
++        os.close(fd)
++        try:
++            pix.save(tmp)
++            os.replace(tmp, target)
++        finally:
++            if os.path.exists(tmp):
++                os.unlink(tmp)
++
++
+ def page_image(bill_id: str, page: int) -> Path:
+-    p = get_storage().pull(bill_id) / f"page-{page}.png"
+-    if not p.exists():
++    """第 page 页的页面图；PDF 页面首次访问时渲染并保存（对象存储模式下同步上传该页）。"""
++    d = get_storage().pull(bill_id)
++    p = d / f"page-{page}.png"
++    if p.exists():
++        return p
++    src = d / "original.pdf"
++    if page < 1 or not src.exists():
+         raise FileNotFoundError(p)
++    try:
++        _render_pdf_page(src, page, p)
++    except UploadRejected as e:
++        raise FileNotFoundError(p) from e
++    get_storage().push(f"{bill_id}/{p.name}")
+     return p
+ 
+ 
+ def has_original(bill_id: str) -> bool:
+-    try:
+-        page_image(bill_id, 1)
+-        return True
+-    except FileNotFoundError:
+-        return False
++    d = get_storage().pull(bill_id)
++    return d.is_dir() and any(f.name.startswith("original") for f in d.iterdir())
+ 
+ 
+ def purge_files(bill_id: str) -> None:
 diff --git a/backend/app/pipeline.py b/backend/app/pipeline.py
-index 399c0c5..f745311 100644
+index 399c0c5..66c6ddb 100644
 --- a/backend/app/pipeline.py
 +++ b/backend/app/pipeline.py
-@@ -152,7 +152,9 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
+@@ -12,15 +12,20 @@ from app.modules.gateway.sensitive import protect, reveal
+ 
+ from app.billtypes.residential import PLUGINS as RESIDENTIAL_PLUGINS, detect_type as detect_residential
+ from app.billtypes.nonresidential import AgriculturalPlugin, CommercialIndustrialPlugin
++from app.billtypes.group import GroupPlugin
++GROUP_PLUGIN = GroupPlugin()
+ NONRESIDENTIAL_PLUGINS = [AgriculturalPlugin(), CommercialIndustrialPlugin()]
+-PLUGINS = [*RESIDENTIAL_PLUGINS, *NONRESIDENTIAL_PLUGINS]
++PLUGINS = [*RESIDENTIAL_PLUGINS, *NONRESIDENTIAL_PLUGINS, GROUP_PLUGIN]
+ NONRESIDENTIAL_CODES = {p.code for p in NONRESIDENTIAL_PLUGINS}
++BRANCH_ONLY_CODES = {GROUP_PLUGIN.code}   # 集团户明细含上千子户信息，只在营业厅渠道开放
+ TYPE_NAMES = {p.code: p.name for p in PLUGINS}
+ NONRESIDENTIAL_HINT = re.compile(r'农业生产|农业排灌|农业用电|工商业|大工业|普通工业')
+ 
+ 
+ def detect_type(rows):
+     """返回 (插件, 候选类别)。类别不确定或多类混合时插件为 None、候选非空，交给人工确认，不套用居民规则。"""
++    if GROUP_PLUGIN.detect(rows) >= .8:
++        return GROUP_PLUGIN, []
+     matches = [p for p in NONRESIDENTIAL_PLUGINS if p.detect(rows) >= .8]
+     if len(matches) == 1:
+         return matches[0], []
+@@ -37,6 +42,8 @@ def plugin_for(code: str | None):
+ 
+ 
+ def channel_allows(bill: Bill, plugin) -> bool:
++    if plugin.code in BRANCH_ONLY_CODES:
++        return bill.channel == "branch"
+     if plugin.code not in NONRESIDENTIAL_CODES:
+         return True
+     return (bill.channel or "resident") in get_settings().channels_for_nonresidential()
+@@ -58,15 +65,23 @@ log = logging.getLogger(__name__)
+ 
+ def read_segments(bill: Bill) -> tuple[list[Segment], str]:
+     s = get_settings()
+-    text = ocr.pdf_text_segments(original_pdf(bill.id), s.max_pdf_pages) if bill.file_kind == "pdf" else []
++    text = ocr.pdf_text_segments(original_pdf(bill.id)) if bill.file_kind == "pdf" else []
++    by_page: dict[int, list[Segment]] = {}
++    for segment in text:
++        by_page.setdefault(segment.page, []).append(segment)
+     segs, engine = [], None
+     used_text = used_ocr = False
++    ocr_pages = 0
+     for page in range(1, bill.page_count + 1):
+-        page_text = [segment for segment in text if segment.page == page]
++        page_text = by_page.get(page, [])
+         if ocr.pdf_has_text(page_text):
+             segs += page_text
+             used_text = True
+         else:
++            # 上传时已限制扫描页数；这里再兜底，长 PDF 中零星的无文字页最多 OCR max_pdf_pages 页
++            ocr_pages += 1
++            if ocr_pages > s.max_pdf_pages:
++                continue
+             engine = engine or ocr.get_engine(s.ocr_engine)
+             segs += engine.recognize(page_image(bill.id, page), page)
+             used_ocr = True
+@@ -140,6 +155,7 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
+         bill.bill_type, bill.status, bill.stage = plugin.code, "unsupported", "done"
+         bill.first_reading = {**first_reading.build("unsupported", {}),
+                               "status_text": f"{plugin.name}的解读暂未在此渠道开放，请到营业厅咨询。"}
++        bill.process_ms = int((time.monotonic() - started) * 1000)
+         return
+     bill.bill_type = plugin.code
+     fields, conflicts = plugin.extract(rows, source)
+@@ -152,7 +168,9 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
          if area["scope"] == "outside" and any("江苏" in t for t in header):
              area = {"scope": "unknown", "city": None}
      if area["scope"] == "outside":
@@ -297,6 +1341,70 @@ index 399c0c5..f745311 100644
          bill.first_reading = first_reading.build("out_of_area", {}, area=area)
          bill.process_ms = int((time.monotonic() - started) * 1000)
          return
+@@ -160,9 +178,16 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
+     layout = plugin.layout(rows) if hasattr(plugin, "layout") else None
+     bill.extra = {**(bill.extra or {}), "conflicts": {k: values for k, values in conflicts.items() if k in fields and not fields[k].sensitive},
+                   "area": area, "layout": layout}
++    if hasattr(plugin, "breakdown"):
++        bill.extra = {**bill.extra, "breakdown": plugin.breakdown(rows)}
++    tables = None
++    if hasattr(plugin, "tables"):
++        # 集团户：子户明细按 PDF 表格线解析（扫描件不解析，汇总照常解读）
++        tables = plugin.tables(rows, original_pdf(bill.id) if bill.file_kind == "pdf" else None) or {}
++        tables["analysis"] = plugin.analysis(rows)
+     bill.sensitive_raw = protect({k: f.value for k, f in fields.items() if f.sensitive and f.value})
+     progress("writing")
+-    _save_assessment(db, bill, plugin, fields, conflicts, set())
++    _save_assessment(db, bill, plugin, fields, conflicts, set(), tables=tables)
+     bill.stage = "done"
+     from app.modules import incidents
+     incidents.resolve(db, bill.id)
+@@ -175,7 +200,8 @@ def _process_bill(db: Session, bill_id: str, progress=None, force_type: str | No
+ 
+ 
+ def _save_assessment(db: Session, bill: Bill, plugin, fields: dict[str, ExtractedField],
+-                     conflicts: dict, user_confirmed: set[str], *, review_relations: bool = True) -> None:
++                     conflicts: dict, user_confirmed: set[str], *, review_relations: bool = True,
++                     tables: dict | None = None) -> None:
+     s = get_settings()
+     a = assess(plugin, fields, conflicts, s.min_confidence, user_confirmed, review_relations=review_relations)
+     bill.status = "partial" if plugin.code != "residential" and a.status == "ok" else a.status
+@@ -214,9 +240,25 @@ def _save_assessment(db: Session, bill: Bill, plugin, fields: dict[str, Extracte
+         calculation["checks"] = [{"rule": rule.id, "name": rule.name, "outcome": out.outcome,
+                                    "detail": out.detail, "fields": out.fields}
+                                   for rule in plugin.rules for out in [rule.check(effective)]]
++    if plugin.code == GROUP_PLUGIN.code:
++        from app.billtypes import group
++        extra = dict(bill.extra or {})
++        previous = extra.get("group") or {}
++        if tables is None:
++            # 补填、确认汇总字段后重新核对：沿用已解析的明细
++            tables = {"accounts": group.reveal_accounts(previous) or [], "analysis": previous.get("analysis") or [],
++                      **(previous.get("parse") or {})}
++        # 明细只加密保存，不进 facts、不进提示词
++        extra["group"] = {**group.summarize(tables, facts), "analysis": tables.get("analysis") or [],
++                          "parse": {k: tables.get(k, 0) for k in ("mismatched", "unmatched_fee_rows", "bad_rows")},
++                          "accounts_enc": group.protect_accounts(tables)}
++        bill.extra = extra
++        bill.first_reading = group.reading(bill.status, facts, extra["group"])
++        return
+     if plugin.code != "residential":
+         from app.billtypes.nonresidential import reading
+-        bill.first_reading = reading(bill.status, facts, plugin.code, (bill.extra or {}).get("policy_snapshot"))
++        bill.first_reading = reading(bill.status, facts, plugin.code, (bill.extra or {}).get("policy_snapshot"),
++                                     (bill.extra or {}).get("breakdown"))
+         return
+     from app.modules.content.service import published
+     content = {"first_reading": published(db, "first_reading"), "suggestions": published(db, "suggestions")}
+@@ -266,6 +308,8 @@ def purge_expired(db: Session) -> int:
+     for b in bills:
+         purge_files(b.id)
+         b.sensitive_raw = None
++        if (b.extra or {}).get("group", {}).get("accounts_enc"):
++            b.extra = {**b.extra, "group": {**b.extra["group"], "accounts_enc": None}}
+         b.purged_at = now
+     return len(bills)
+ 
 diff --git a/backend/app/worker/main.py b/backend/app/worker/main.py
 index 055009e..324ba04 100644
 --- a/backend/app/worker/main.py
@@ -338,6 +1446,254 @@ index 055009e..324ba04 100644
      with session_scope() as db:
          from app.models import Job
          job = db.get(Job, job_id)
+diff --git a/backend/tests/long_bill_samples.py b/backend/tests/long_bill_samples.py
+new file mode 100644
+index 0000000..422f979
+--- /dev/null
++++ b/backend/tests/long_bill_samples.py
+@@ -0,0 +1,242 @@
++"""虚构的长账单样本（集团户账单），按网上国网集团户账单的版式生成，用于回归测试。
++
++所有户号、户名、地址、数值均为虚构。版式要点与真实账单一致：
++- 第 1 页：标签与值粘连（“集团户编号9900…”）、账单周期起止日期竖排、用电地址折行、右栏“用能分析”、斜排半透明水印；
++- 电量明细、电费明细两张表：每条横线按列分段绘制；多表计子户用只覆盖部分列的横线分出子行；
++- 户号、户名、地址在单元格内折行；跨页的记录在新页顶部没有上框线，并可能重复序号；
++- 表格下方有页脚“第 N 页，共 M 页”，电费明细末尾有“备注：”。
++"""
++from __future__ import annotations
++
++import re
++from dataclasses import dataclass
++from decimal import ROUND_HALF_UP, Decimal
++
++import pymupdf
++
++W, H = 595.28, 841.89
++KWH_X = [0.053, 0.094, 0.155, 0.226, 0.287, 0.343, 0.398, 0.438, 0.479, 0.524, 0.569, 0.611]
++FEE_X = [0.053, 0.094, 0.155, 0.226, 0.287, 0.398, 0.438, 0.524, 0.611]
++RIGHT = 0.654
++ROW = 0.0465
++BOTTOM = 0.95
++FONT = "china-s"
++SIZE = 6.5
++
++
++@dataclass
++class Meter:
++    no: str
++    prev: str
++    curr: str
++    mult: str = "1"
++    loss: str = "0"
++    listed: str | None = None          # 电量列的值；None 时按示数推算
++
++    def metered(self) -> Decimal:
++        return ((Decimal(self.curr) - Decimal(self.prev)) * Decimal(self.mult)).quantize(Decimal(1), ROUND_HALF_UP)
++
++    def kwh_listed(self) -> str:
++        return self.listed if self.listed is not None else str(self.metered() + Decimal(self.loss))
++
++
++@dataclass
++class Account:
++    seq: int
++    no: str
++    address: str
++    unit: str
++    meters: list[Meter]
++    refund: str = "0"
++    fee: str = "0"
++    pf_fee: str = "0"
++    split_after: int | None = None      # 在第几个子行后跨页（测试跨页续行）
++    repeat_seq: bool = False             # 跨页后新页是否重复序号、户号
++
++    def kwh(self) -> Decimal:
++        return sum((m.metered() + Decimal(m.loss) for m in self.meters), Decimal(0)) + Decimal(self.refund)
++
++
++def accounts(n: int = 30) -> list[Account]:
++    out = []
++    for i in range(1, n + 1):
++        prev = Decimal(1000 + i * 37) + Decimal(i) / 100
++        use = Decimal(0) if i == 3 else Decimal(50 + i * 11) + Decimal(i % 7) / 10
++        meters = [Meter(f"7{i:05d}", str(prev), str(prev + use))]
++        acc = Account(i, f"99010000{i:05d}", f"江苏省苏州市测试区示例路{i}号示例小区{i}幢{i % 4 + 1}单元基站",
++                      "测试供电所" if i % 2 else "示例供电所", meters)
++        if i == 5:                                   # 两块表
++            acc.meters.append(Meter(f"8{i:05d}", "200.5", "260.75", "2", "3"))
++        if i == 8:                                   # 电量列与示数推算值不一致
++            acc.meters[0].listed = str(int(acc.meters[0].metered()) // 2)
++        if i == 9:                                   # 退补电量计入电量列
++            acc.refund = "-10"
++            acc.meters[0].listed = str(acc.meters[0].metered() - 10)
++        if i == 11:                                  # 两块表、跨页（新页重复序号）
++            acc.meters.append(Meter(f"8{i:05d}", "0", "0"))
++            acc.split_after, acc.repeat_seq = 1, True
++        out.append(acc)
++    for acc in out:
++        acc.fee = str((acc.kwh() * Decimal("0.7413")).quantize(Decimal("0.01"), ROUND_HALF_UP))
++    return out
++
++
++def totals(accs: list[Account]) -> tuple[int, Decimal, Decimal]:
++    return len(accs), sum((a.kwh() for a in accs), Decimal(0)), sum((Decimal(a.fee) for a in accs), Decimal(0))
++
++
++class _Writer:
++    def __init__(self):
++        self.doc = pymupdf.open()
++        self.page = None
++        self.y = 0.0
++
++    def new_page(self):
++        self.page = self.doc.new_page(width=W, height=H)
++        self.page.insert_text((0.80 * W, 0.20 * H), "test01", fontname="helv", fontsize=15, fill_opacity=0.1,
++                              color=(0.5, 0.5, 0.5), morph=(pymupdf.Point(0.80 * W, 0.20 * H), pymupdf.Matrix(-20)))
++        self.y = 0.0
++
++    def text(self, x, y, s, size=SIZE):
++        """y 为文字中心的纵坐标（页面比例）。"""
++        # 数字、字母用西文字体（中文字体里的数字是全角宽度，会溢出单元格）；中文分段写入
++        cx = x * W
++        for chunk in re.findall(r"[\x00-\x7f]+|[^\x00-\x7f]+", s):
++            ascii_ = chunk.isascii()
++            self.page.insert_text((cx, y * H + size * 0.35), chunk, fontname="helv" if ascii_ else FONT, fontsize=size)
++            cx += pymupdf.get_text_length(chunk, fontname="helv", fontsize=size) if ascii_ else size * len(chunk)
++
++    def hline(self, y, starts, right=RIGHT):
++        for a, b in zip(starts, starts[1:] + [right]):
++            self.page.draw_line((a * W, y * H), (b * W, y * H), width=0.5)
++
++    def footer(self):
++        n = self.doc.page_count
++        self.text(0.44, 0.99, f"第{n}页")
++
++
++def _cell_lines(x, yc, parts, w):
++    step = 0.012
++    start = yc - step * (len(parts) - 1) / 2
++    for k, p in enumerate(parts):
++        w.text(x + 0.004, start + k * step, p)
++
++
++def _header(w, starts, titles):
++    w.hline(w.y, starts)
++    for x, t in zip(starts, titles):
++        _cell_lines(x, w.y + ROW / 2, t, w)
++    w.y += ROW
++
++
++def _kwh_table(w, accs):
++    w.text(0.053, w.y + 0.012, "电量明细列表", 9)
++    w.y += 0.025
++    _header(w, KWH_X, [["序号"], ["户号"], ["户名"], ["电能表编", "号"], ["上期示", "数"], ["本期示", "数"], ["倍率"],
++                       ["变损"], ["线损"], ["退补"], ["电量"], ["备注"]])
++    for a in accs:
++        bands = len(a.meters)
++        if w.y + ROW * (a.split_after or bands) > BOTTOM:
++            w.hline(w.y, KWH_X)
++            w.footer()
++            w.new_page()
++        top = w.y
++        pieces = [(i, m) for i, m in enumerate(a.meters)]
++        first_page = pieces[:a.split_after] if a.split_after else pieces
++        rest = pieces[a.split_after:] if a.split_after else []
++
++        def record_text(y0, n_bands, with_seq=True):
++            yc = y0 + ROW * n_bands / 2
++            if with_seq:
++                _cell_lines(KWH_X[0], yc, [str(a.seq)], w)
++            _cell_lines(KWH_X[1], yc, [a.no[:7], a.no[7:]], w)
++            _cell_lines(KWH_X[2], yc, ["测试通信", "有限公司", "示例分公", "司"], w)
++
++        def band(i, m, y0, full):
++            w.hline(y0, KWH_X if full else KWH_X[3:])
++            yc = y0 + ROW / 2
++            vals = [m.no, m.prev, m.curr, m.mult, m.loss, "0", a.refund if i == 0 else "0", m.kwh_listed(), ""]
++            for x, v in zip(KWH_X[3:], vals):
++                _cell_lines(x, yc, [v[:7], v[7:]] if len(v) > 7 else [v], w)
++
++        for k, (i, m) in enumerate(first_page):
++            band(i, m, top + k * ROW, k == 0)
++        record_text(top, len(first_page))
++        w.y = top + ROW * len(first_page)
++        if rest:
++            w.hline(w.y, KWH_X)
++            w.footer()
++            w.new_page()
++            top = 0.0
++            for k, (i, m) in enumerate(rest):
++                yc = top + k * ROW
++                if k:
++                    w.hline(yc, KWH_X[3:])
++                vals = [m.no, m.prev, m.curr, m.mult, m.loss, "0", "0", m.kwh_listed(), ""]
++                for x, v in zip(KWH_X[3:], vals):
++                    _cell_lines(x, yc + ROW / 2, [v], w)
++            if a.repeat_seq:
++                record_text(top, len(rest))
++            w.y = top + ROW * len(rest)
++    w.hline(w.y, KWH_X)
++
++
++def _fee_table(w, accs):
++    if w.y + 0.025 + ROW * 2 > BOTTOM:
++        w.footer()
++        w.new_page()
++        w.y = 0.03
++    w.text(0.053, w.y + 0.012, "电费明细列表", 9)
++    w.y += 0.025
++    _header(w, FEE_X, [["序号"], ["户号"], ["户名"], ["供电单位"], ["用电地址"], ["电费"], ["其中功率因数", "调整电费"],
++                       ["其中输配容(", "需)量电费"], ["备注"]])
++    for a in accs:
++        if w.y + ROW > BOTTOM:
++            w.hline(w.y, FEE_X)
++            w.footer()
++            w.new_page()
++            w.y = 0.046
++            w.hline(w.y, FEE_X)
++        w.hline(w.y, FEE_X)
++        yc = w.y + ROW / 2
++        addr = a.address
++        cells = [[str(a.seq)], [a.no[:7], a.no[7:]], ["测试通信", "有限公司"], [a.unit],
++                 [addr[:9], addr[9:18], addr[18:]], [a.fee], [a.pf_fee], ["0"], [""]]
++        for x, c in zip(FEE_X, cells):
++            _cell_lines(x, yc, [p for p in c if p], w)
++        w.y += ROW
++    w.hline(w.y, FEE_X)
++    w.text(0.053, w.y + 0.02, "备注：1.本账单为虚构测试样本。", 7)
++    w.footer()
++
++
++def group_bill_pdf(accs: list[Account] | None = None, *, total_kwh=None, total_fee=None, count=None) -> bytes:
++    """返回虚构集团户账单 PDF。total_kwh / total_fee / count 可覆盖第 1 页汇总，用于测试核对不一致。"""
++    accs = accs or accounts()
++    n, kwh, fee = totals(accs)
++    count, total_kwh, total_fee = count or n, total_kwh or kwh, total_fee or fee
++    w = _Writer()
++    w.new_page()
++    w.text(0.33, 0.06, "国网江苏省电力有限公司 集团户电费账单", 11)
++    w.text(0.13, 0.134, "账单周期", 7)
++    w.text(0.12, 0.154, "2024-10-01", 7)
++    w.text(0.151, 0.171, "至", 7)
++    w.text(0.12, 0.191, "2024-10-31", 7)
++    w.text(0.22, 0.134, "集团户编号9900000000000001", 7)
++    w.text(0.22, 0.158, "集团户名称测试通信集团", 7)
++    w.text(0.37, 0.176, "用电地址江苏省苏州市测试区示例路", 7)
++    w.text(0.43, 0.188, "1号测试大楼", 7)
++    w.text(0.714, 0.192, "总户数", 7)
++    w.text(0.774, 0.192, str(count), 7)
++    w.text(0.06, 0.254, f"本期电量 {total_kwh}千瓦时", 8)
++    w.text(0.35, 0.254, f"本期电费 {total_fee}元", 8)
++    for k, line in enumerate(["用能分析", "1.本期电量", "您本期(2024年10月01日至10月31日)的电",
++                              f"量为{total_kwh}千瓦时,较上期(2024年09月", "01日至09月30日)环比减少0.17%。",
++                              "2.本期户数", "您本期(2024年10月01日至10月31日)的用",
++                              f"电总户数为{count}户,较上期(2024年09月01", "日至09月30日)减少4户。"]):
++        w.text(0.673, 0.29 + k * 0.013, line, 6.5)
++    w.y = 0.31
++    _kwh_table(w, accs)
++    w.y += 0.02
++    _fee_table(w, accs)
++    return w.doc.tobytes()
 diff --git a/backend/tests/test_branch.py b/backend/tests/test_branch.py
 index 7effeeb..482e94f 100644
 --- a/backend/tests/test_branch.py
@@ -390,6 +1746,323 @@ index 04d5494..cf7f02b 100644
      stats = boss.get("/api/admin/stats?days=7").json()
      assert stats["channels"]["resident"]["bills"] >= 1
      csv = boss.get("/api/admin/stats/export?days=3")
+diff --git a/backend/tests/test_long_bills.py b/backend/tests/test_long_bills.py
+new file mode 100644
+index 0000000..08358b0
+--- /dev/null
++++ b/backend/tests/test_long_bills.py
+@@ -0,0 +1,208 @@
++"""长账单回归（虚构脱敏样本）：页数分层上限、按需渲染、地址折行与竖排账期、受电点分项、小数点检查、集团户。
++
++真实样本的同类回归见 test_long_bills_real.py（需设置 BA_REAL_SAMPLES）。
++"""
++from datetime import datetime, timedelta, timezone
++
++import pymupdf
++import pytest
++
++from app.billtypes.base import FieldSpec
++from app.billtypes.group import GroupPlugin, verify
++from app.billtypes.nonresidential import breakdown_text, parse_breakdown
++from app.core.config import get_settings
++from app.core.db import session_scope
++from app.models import AuditLog, Bill
++from app.modules.recognize import ocr
++from app.modules.recognize.extract import extract_period_column, extract_wrapped, summary_rows
++from app.modules.recognize.rows import group_rows
++from app.modules.recognize.types import Segment
++from app.modules.upload.service import bill_dir as upload_dir
++from tests.long_bill_samples import accounts, group_bill_pdf, totals
++from tests.test_branch import CONSENT, make_worker
++
++
++def _text_pdf(pages: int, text=True) -> bytes:
++    doc = pymupdf.open()
++    for i in range(pages):
++        page = doc.new_page(width=595, height=842)
++        if text:
++            page.insert_text((40, 60), f"测试页面 {i + 1} 用于检查长 PDF 的页数上限与按需渲染", fontname="china-s", fontsize=10)
++    return doc.tobytes()
++
++
++# ---------- 1. 页数上限分层 ----------
++
++def test_text_pdf_page_limits_by_channel(client):
++    s = get_settings()
++    assert s.pdf_page_limit("resident") == 20 and s.pdf_page_limit("branch") == 300
++    ok = client.post("/api/bills", files={"file": ("a.pdf", _text_pdf(8), "application/pdf")})
++    assert ok.status_code == 200, ok.text                                  # 电子账单超过 5 页也可上传
++    too_many = client.post("/api/bills", files={"file": ("a.pdf", _text_pdf(21), "application/pdf")})
++    assert too_many.status_code == 400 and "营业厅" in too_many.json()["detail"]
++    staff = make_worker("long.pages", "长账单厅")
++    r = staff.post("/api/branch/services", files={"file": ("a.pdf", _text_pdf(21), "application/pdf")}, data=CONSENT)
++    assert r.status_code == 200, r.text
++    staff.post(f"/api/branch/services/{r.json()['id']}/finish", json={"status": "aborted"})
++
++
++def test_scanned_pdf_still_limited_to_ocr_pages(client):
++    r = client.post("/api/bills", files={"file": ("s.pdf", _text_pdf(6, text=False), "application/pdf")})
++    assert r.status_code == 400 and "扫描件" in r.json()["detail"]
++
++
++# ---------- 2. PDF 页面图按需渲染 ----------
++
++def test_pdf_pages_render_on_first_view(client):
++    r = client.post("/api/bills", files={"file": ("a.pdf", _text_pdf(8), "application/pdf")})
++    bill_id = r.json()["id"]
++    folder = upload_dir(bill_id)
++    assert not list(folder.glob("page-*.png"))                              # 上传时不逐页渲染
++    page = client.get(f"/api/bills/{bill_id}/pages/7")
++    assert page.status_code == 200 and page.headers["content-type"] == "image/png"
++    assert [p.name for p in folder.glob("page-*.png")] == ["page-7.png"]
++    assert client.get(f"/api/bills/{bill_id}/pages/9").status_code == 404
++
++
++# ---------- 3. 版面取值：折行地址、竖排账期、分项截断 ----------
++
++def _seg(text, x0, y0, x1, y1, page=1):
++    return Segment(text, (x0, y0, x1, y1), 1.0, page)
++
++
++def test_wrapped_address_and_stacked_period():
++    segs = [_seg("账单周期", .13, .125, .185, .135), _seg("2024-10-01", .12, .142, .195, .152),
++            _seg("至", .151, .159, .165, .169), _seg("2024-10-31", .12, .18, .195, .189),
++            _seg("用电地址江苏省徐州市示例县", .37, .165, .60, .175), _seg("示例街道1号", .441, .178, .55, .188),
++            _seg("市场化属性", .62, .171, .70, .181), _seg("零售用户", .71, .171, .80, .181)]
++    rows = group_rows(segs)
++    address = extract_wrapped(rows, FieldSpec("address", "用电地址", "基本信息", [r"用电地址"], "address"), r"用电地址", "t",
++                              stop_labels="市场化属性")
++    assert address.value == "江苏省徐州市示例县示例街道1号"
++    period = extract_period_column(rows, FieldSpec("period", "账单周期", "基本信息", [r"账单周期"], "period"), "t")
++    assert period.value == "2024-10-01至2024-10-31"
++
++
++def test_summary_rows_cut_only_before_point_details():
++    head = [_seg("本期电费 100.00元", .05, .1, .5, .11), _seg("账单详情 单位:千瓦时", .05, .2, .5, .21)]
++    detail = [_seg("* 受电点:受电点 1(电能表编号:100001) 60.00元", .05, .3, .9, .31)]
++    assert [r.text for r in summary_rows(group_rows(head + detail))] == ["本期电费 100.00元"]
++    assert len(summary_rows(group_rows(head))) == 2                         # 居民新版“账单详情”是正文，不截断
++
++
++def test_point_breakdown_online_and_print():
++    online = group_rows([_seg("* 受电点:受电点 1(电能表编号:100001、100002) 60.00元", .05, .1, .9, .11),
++                         _seg("电能表编号:100001,电价:(两部制)(10kV)大工业", .05, .12, .9, .13),
++                         _seg("* 受电点:受电点 2(电能表编号:100003) 40.50元", .05, .2, .9, .21),
++                         _seg("电能表编号:100003,电价:(两部制)(10kV)大工业", .05, .22, .9, .23)])
++    b = parse_breakdown(online)
++    assert [p["amount"] for p in b["points"]] == ["60.00", "40.50"] and b["has_amounts"] and b["total"] == "100.50"
++    facts = {"energy_fee": {"value": "100.50", "state": "confirmed"}}
++    assert "与本期电费一致" in breakdown_text(b, facts)
++    printed = group_rows([_seg("受电点:受电点 1(电能表编号:100001)", .05, .1, .9, .11),
++                          _seg("受电点:受电点 2(电能表编号:100003)", .05, .2, .9, .21)])
++    b = parse_breakdown(printed)
++    assert not b["has_amounts"] and "线上版" in breakdown_text(b, facts)
++
++
++def test_lost_decimal_flag():
++    # (x0, y0, x1, y1, text, block, line, word)
++    words = [(10, 10, 30, 20, "294", 0, 0, 0), (31, 10, 36, 20, "1", 0, 0, 1),     # 紧贴的两个整数：疑似丢小数点
++             (60, 10, 80, 20, "12", 0, 0, 2), (100, 10, 120, 20, "34", 0, 0, 3)]   # 正常间距
++    assert ocr.lost_decimal_words(words) == {0, 1}
++
++
++# ---------- 4. 集团户 ----------
++
++def _group_rows(data, tmp_path):
++    path = tmp_path / "g.pdf"
++    path.write_bytes(data)
++    return group_rows(ocr.pdf_text_segments(path)), path
++
++
++def test_group_tables_parse_and_reconcile(tmp_path):
++    accs = accounts()
++    rows, path = _group_rows(group_bill_pdf(accs), tmp_path)
++    plugin = GroupPlugin()
++    assert plugin.detect(rows) >= .8
++    fields, _ = plugin.extract(rows, "pdf_text")
++    n, kwh, fee = totals(accs)
++    assert fields["account_count"].value == str(n) and fields["total_kwh"].value == str(kwh)
++    assert fields["energy_fee"].value == str(fee) and fields["period"].value == "2024-10-01至2024-10-31"
++    assert fields["address"].value == "江苏省苏州市测试区示例路1号测试大楼"
++    tables = plugin.tables(rows, path)
++    got = {a["seq"]: a for a in tables["accounts"]}
++    assert sorted(got) == list(range(1, n + 1))
++    assert len(got[5]["meters"]) == 2 and len(got[11]["meters"]) == 2        # 多表计、跨页续行（新页重复序号）
++    assert got[11]["account_no"] == "9901000000011"
++    assert got[8]["kwh_differs"] and not got[9]["kwh_differs"] and got[9]["refund"] == "-10"
++    assert got[3]["kwh"] == "0"
++    facts = {k: {"value": f.value, "state": "confirmed"} for k, f in fields.items()}
++    assert verify(tables, facts)["ok"]
++    assert plugin.analysis(rows) == ["本期电量环比减少0.17%", "总户数较上期减少4户"]
++
++
++def test_group_bill_branch_flow(monkeypatch):
++    from app.modules.gateway import client as gateway
++    monkeypatch.setattr(gateway, "chat_complete", lambda *a, **k: pytest.fail("集团户追问不应调用模型"))
++    staff = make_worker("group.synthetic", "集团户测试厅")
++    r = staff.post("/api/branch/services", files={"file": ("g.pdf", group_bill_pdf(), "application/pdf")}, data=CONSENT)
++    assert r.status_code == 200, r.text
++    sid = r.json()["id"]
++    bill = staff.get(f"/api/branch/services/{sid}").json()["bill"]
++    assert bill["bill_type"] == "group" and bill["group"]["ok"] and "accounts_enc" not in bill["group"]
++    assert bill["group"]["zero_kwh"] == 1 and bill["group"]["kwh_differs"] == 1
++    lookup = lambda **p: staff.get(f"/api/branch/services/{sid}/group-accounts", params=p)
++    hit = lookup(q="9901000000012").json()
++    assert hit["total"] == 1 and hit["items"][0]["account_no"] == "99*******0012" and "name" not in hit["items"][0]
++    assert lookup(q="示例路7号").json()["total"] == 1
++    assert lookup(kind="zero").json()["items"][0]["seq"] == 3
++    assert lookup(kind="differs").json()["items"][0]["seq"] == 8
++    assert lookup(kind="bogus").status_code == 400
++    with session_scope() as db:
++        logs = db.query(AuditLog).filter(AuditLog.action == "branch_group_lookup", AuditLog.target == sid).all()
++        assert len(logs) == 4 and all("q" not in (log.detail or {}) for log in logs)     # 审计不记查询内容
++    reply = staff.post(f"/api/branch/services/{sid}/chat", json={"message": "户号9901000000012电费多少"}).json()
++    assert "9901000000012" not in reply["content"] and "电费" in reply["content"]
++    reply = staff.post(f"/api/branch/services/{sid}/chat", json={"message": "哪些子户电量为0"}).json()
++    assert "序号 3" in reply["content"]
++    with session_scope() as db:
++        stored = db.get(Bill, bill["id"])
++        assert all("9901000000012" not in m.content for m in stored.messages)
++    staff.post(f"/api/branch/services/{sid}/finish", json={"status": "completed", "reason": "explained"})
++
++
++def test_group_bill_not_interpreted_for_residents(client):
++    r = client.post("/api/bills", files={"file": ("g.pdf", group_bill_pdf(), "application/pdf")})
++    assert r.status_code == 200, r.text
++    bill = client.get(f"/api/bills/{r.json()['id']}").json()
++    assert bill["bill_type"] == "group" and bill["status"] == "unsupported" and "营业厅" in bill["first_reading"]["status_text"]
++    assert bill["group"] is None and not bill["fields"]
++
++
++def test_group_mismatch_withholds_lookup_and_purge_clears_details():
++    staff = make_worker("group.mismatch", "集团户核对厅")
++    data = group_bill_pdf(total_kwh=999999)                                 # 汇总与明细不一致
++    r = staff.post("/api/branch/services", files={"file": ("g.pdf", data, "application/pdf")}, data=CONSENT)
++    sid = r.json()["id"]
++    bill = staff.get(f"/api/branch/services/{sid}").json()["bill"]
++    assert not bill["group"]["ok"] and any(not c["ok"] and "电量" in c["name"] for c in bill["group"]["checks"])
++    assert staff.get(f"/api/branch/services/{sid}/group-accounts", params={"kind": "top"}).status_code == 409
++    reply = staff.post(f"/api/branch/services/{sid}/chat", json={"message": "电费最高的子户"}).json()
++    assert "未通过合计核对" in reply["content"]
++    # 汇总值按原件改正后重新核对，明细沿用已解析结果
++    _, kwh, _ = totals(accounts())
++    assert staff.patch(f"/api/branch/services/{sid}/fields", json={"key": "total_kwh", "value": str(kwh)}).status_code == 200
++    bill = staff.get(f"/api/branch/services/{sid}").json()["bill"]
++    assert bill["group"]["ok"]
++    assert staff.get(f"/api/branch/services/{sid}/group-accounts", params={"kind": "top"}).json()["total"] == 30
++    from app.pipeline import purge_expired
++    with session_scope() as db:
++        b = db.get(Bill, bill["id"])
++        b.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
++    with session_scope() as db:
++        assert purge_expired(db) >= 1
++    with session_scope() as db:
++        b = db.get(Bill, bill["id"])
++        assert b.extra["group"]["accounts_enc"] is None and b.extra["group"]["accounts"] == 30
++    staff.post(f"/api/branch/services/{sid}/finish", json={"status": "aborted"})
+diff --git a/backend/tests/test_long_bills_real.py b/backend/tests/test_long_bills_real.py
+new file mode 100644
+index 0000000..b0d589f
+--- /dev/null
++++ b/backend/tests/test_long_bills_real.py
+@@ -0,0 +1,97 @@
++"""长账单真实样本回归（多受电点非居民账单、集团户账单，线上版与打印版）。
++
++真实账单含户名、户号、地址，不随代码提交：把样本放在一个目录里（文件名含“集团户线上版”“集团户打印版”
++“多受电点”及“线上版/打印版”字样即可），设为环境变量 BA_REAL_SAMPLES；未设置时整组跳过。
++不依赖真实样本的同类回归见 test_long_bills.py（合成的脱敏样本）。
++"""
++import os
++from pathlib import Path
++
++import pytest
++
++from app.core.db import session_scope
++from app.models import AuditLog, Bill
++from tests.test_branch import CONSENT, make_worker
++
++SAMPLES = Path(os.environ.get("BA_REAL_SAMPLES", "/nonexistent"))
++real_only = pytest.mark.skipif(not SAMPLES.is_dir(), reason="未提供真实账单样本目录 BA_REAL_SAMPLES")
++
++
++def _find(*words):
++    hits = [p for p in SAMPLES.glob("*.pdf") if all(w in p.name for w in words)]
++    if not hits:
++        pytest.skip("缺少样本：" + "、".join(words))
++    return hits[0].read_bytes()
++
++
++def _finish(staff, sid):
++    staff.post(f"/api/branch/services/{sid}/finish", json={"status": "completed", "reason": "explained"})
++
++
++@real_only
++@pytest.mark.parametrize("version", ["线上版", "打印版"])
++def test_group_bill_branch_lookup(version):
++    staff = make_worker(f"group.real.{version}", "集团户厅")
++    r = staff.post("/api/branch/services", files={"file": ("g.pdf", _find("集团户", version), "application/pdf")}, data=CONSENT)
++    assert r.status_code == 200, r.text
++    sid = r.json()["id"]
++    try:
++        bill = staff.get(f"/api/branch/services/{sid}").json()["bill"]
++        assert bill["bill_type"] == "group" and bill["stage"] == "done", bill.get("error")
++        fields = {f["key"]: f for f in bill["fields"]}
++        assert fields["account_count"]["value"] == "1486"
++        assert fields["total_kwh"]["value"] == "3147324"
++        assert fields["energy_fee"]["value"] == "2331703.56"
++        assert fields["period"]["value"] == "2024-10-01至2024-10-31"
++        assert "*" in fields["account_no"]["value"]
++        with session_scope() as db:
++            group = db.get(Bill, bill["id"]).extra["group"]
++            assert group["ok"], group["checks"]
++            assert group["accounts"] == 1486 and group["zero_kwh"] == 75 and group["kwh_differs"] == 32
++            assert "本期电量环比减少0.17%" in group["analysis"]
++        texts = " ".join(d["text"] for d in bill["first_reading"]["presentation"]["details"])
++        assert "与汇总一致" in texts and "子户" in texts
++
++        # 子户号、地址取自解析结果，不写进测试代码
++        with session_scope() as db:
++            from app.billtypes.group import reveal_accounts
++            first = reveal_accounts(db.get(Bill, bill["id"]).extra["group"])[0]
++        found = staff.get(f"/api/branch/services/{sid}/group-accounts", params={"q": first["account_no"]}).json()
++        assert found["total"] == 1
++        row = found["items"][0]
++        assert row["fee"] == first["fee"] and row["kwh"] == first["kwh"] and "*" in row["account_no"] and "name" not in row
++        assert staff.get(f"/api/branch/services/{sid}/group-accounts", params={"q": first["address"][-6:]}).json()["total"] >= 1
++        top = staff.get(f"/api/branch/services/{sid}/group-accounts", params={"kind": "top"}).json()
++        assert top["total"] == 1486 and float(top["items"][0]["fee"]) >= float(top["items"][1]["fee"])
++        assert staff.get(f"/api/branch/services/{sid}/group-accounts", params={"kind": "differs"}).json()["total"] == 32
++        with session_scope() as db:
++            assert db.query(AuditLog).filter(AuditLog.action == "branch_group_lookup", AuditLog.target == sid).count() == 4
++
++        reply = staff.post(f"/api/branch/services/{sid}/chat", json={"message": f"户号{first['account_no']}这个月电费多少"}).json()
++        assert first["fee"] in reply["content"] and first["account_no"] not in reply["content"]
++    finally:
++        _finish(staff, sid)
++
++
++@real_only
++def test_group_bill_is_not_interpreted_for_residents(client):
++    r = client.post("/api/bills", files={"file": ("g.pdf", _find("集团户", "线上版"), "application/pdf")})
++    assert r.status_code == 400 and "营业厅" in r.json()["detail"]
++
++
++@real_only
++@pytest.mark.parametrize("version", ["线上版", "打印版"])
++def test_multi_point_bill(client, version):
++    r = client.post("/api/bills", files={"file": ("m.pdf", _find("多受电点", version), "application/pdf")})
++    assert r.status_code == 200, r.text
++    with session_scope() as db:
++        bill = db.get(Bill, r.json()["id"])
++        if bill.status == "unsupported":
++            pytest.skip("本环境未在居民渠道开放非居民账单")
++        fields = {f.key: f.value for f in bill.fields}
++        assert fields["period"] == "2024-10-01至2024-10-31"
++        assert fields["energy_fee"] == "8037.87"
++        assert fields["address"].endswith("****")
++        breakdown = bill.extra["breakdown"]
++        assert len(breakdown["points"]) == 2
++        assert breakdown["has_amounts"] == (version == "线上版")
 diff --git a/backend/tests/test_security_fixes.py b/backend/tests/test_security_fixes.py
 new file mode 100644
 index 0000000..e71f44c
@@ -502,8 +2175,50 @@ index 0000000..e71f44c
 +        assert queue.requeue_stale(db) == 0
 +        assert db.get(Job, job_id).status == "running"
 +        db.query(Job).delete()
+diff --git a/deploy/.env.example b/deploy/.env.example
+index e792f33..3b4fffc 100644
+--- a/deploy/.env.example
++++ b/deploy/.env.example
+@@ -42,6 +42,11 @@ BA_UPLOADS_PER_SESSION_PER_DAY=20
+ BA_MAX_UPLOAD_MB=15
+ # 一份账单最多上传几张照片（合并为多页）
+ BA_MAX_UPLOAD_FILES=4
++# PDF 页数上限：带文字层的电子账单按渠道放宽（营业厅需办理集团户账单，子户多时上百页）；
++# 无文字层的扫描页需逐页 OCR，仍按 BA_MAX_PDF_PAGES 限制
++BA_MAX_PDF_PAGES=5
++BA_MAX_PDF_PAGES_RESIDENT=20
++BA_MAX_PDF_PAGES_BRANCH=300
+ # 结构化记录留存（天，待业务与合规确认）
+ BA_RECORD_RETENTION_DAYS=365
+ BA_USAGE_RETENTION_DAYS=730
+diff --git "a/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\205\215\347\275\256\351\241\271\346\270\205\345\215\225.csv" "b/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\205\215\347\275\256\351\241\271\346\270\205\345\215\225.csv"
+index 8f0c925..90b1185 100644
+--- "a/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\205\215\347\275\256\351\241\271\346\270\205\345\215\225.csv"
++++ "b/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\205\215\347\275\256\351\241\271\346\270\205\345\215\225.csv"
+@@ -6,6 +6,8 @@ BA_STORAGE_DIR,data/files,<class 'pathlib.Path'>
+ BA_FRONTEND_DIST,../frontend/dist,<class 'pathlib.Path'>
+ BA_MAX_UPLOAD_MB,15,<class 'int'>
+ BA_MAX_PDF_PAGES,5,<class 'int'>
++BA_MAX_PDF_PAGES_RESIDENT,20,<class 'int'>
++BA_MAX_PDF_PAGES_BRANCH,300,<class 'int'>
+ BA_UPLOADS_PER_SESSION_PER_DAY,20,<class 'int'>
+ BA_RETENTION_DAYS,7,<class 'int'>
+ BA_OCR_ENGINE,auto,<class 'str'>
+diff --git a/eval/run_eval.py b/eval/run_eval.py
+index 76f5f3d..d505f94 100644
+--- a/eval/run_eval.py
++++ b/eval/run_eval.py
+@@ -40,7 +40,7 @@ def same(a: str | None, b: str | None) -> bool:
+ 
+ def segments_for(path: Path, engine_name: str):
+     if path.suffix.lower() == ".pdf":
+-        segs = ocr.pdf_text_segments(path, 5)
++        segs = ocr.pdf_text_segments(path)
+         if ocr.pdf_has_text(segs):
+             return segs, "pdf_text"
+         import pymupdf, tempfile
 diff --git a/frontend/src/api.real.js b/frontend/src/api.real.js
-index 874c49f..acd3187 100644
+index 874c49f..4e8b38c 100644
 --- a/frontend/src/api.real.js
 +++ b/frontend/src/api.real.js
 @@ -128,7 +128,7 @@ export const createAdminUser = (data) => request('POST', '/api/admin/users', dat
@@ -515,6 +2230,88 @@ index 874c49f..acd3187 100644
  export const adminAlerts = () => request('GET', '/api/admin/alerts')
  export const adminHealth = () => request('GET', '/api/admin/health')
  export const adminJobs = (status = 'failed') => request('GET', `/api/admin/jobs?status=${status}`)
+@@ -168,6 +168,7 @@ export const branchChooseType = (id, billType) => request('POST', `/api/branch/s
+ export const branchGet = (id) => request('GET', `/api/branch/services/${id}`)
+ export const branchPage = (id, page) => `/api/branch/services/${id}/pages/${page}`
+ export const branchCorrect = (id, key, value) => request('PATCH', `/api/branch/services/${id}/fields`, { key, value })
++export const branchGroupAccounts = (id, q = '', kind = 'search') => request('GET', `/api/branch/services/${id}/group-accounts?q=${encodeURIComponent(q)}&kind=${kind}`)
+ export const branchAsk = (id, message) => request('POST', `/api/branch/services/${id}/chat`, { message })
+ export const branchFinish = (id, status, reason = null, note = null) => request('POST', `/api/branch/services/${id}/finish`, { status, reason, note })
+ export const branchReport = (days, offset = 0) => request('GET', `/api/branch/report?days=${days}&offset=${offset}`)
+diff --git a/frontend/src/components/GroupAccounts.vue b/frontend/src/components/GroupAccounts.vue
+new file mode 100644
+index 0000000..af72fdf
+--- /dev/null
++++ b/frontend/src/components/GroupAccounts.vue
+@@ -0,0 +1,56 @@
++<template>
++  <section class="resident-card">
++    <h2>子户查询</h2>
++    <template v-if="!summary?.ok">
++      <p class="mt-2 text-sm text-amber-800">子户明细未通过合计核对，暂不提供查询，请对照原件明细页。</p>
++      <ul class="mt-2 space-y-1 text-sm text-muted"><li v-for="c in summary?.checks || []" :key="c.name">{{ c.ok ? '✓' : '✗' }} {{ c.detail }}</li></ul>
++    </template>
++    <template v-else>
++      <p class="mt-2 text-sm text-muted">明细共 {{ summary.accounts }} 户，已与第 1 页汇总的户数、电量、电费核对一致。户号、地址已脱敏，每次查询记入审计日志。</p>
++      <form class="mt-3 flex gap-2" @submit.prevent="run('search')">
++        <input v-model.trim="q" maxlength="40" class="profile-input flex-1" placeholder="输入户号（至少 4 位数字）或地址关键词" aria-label="户号或地址关键词" />
++        <button class="resident-primary" :disabled="busy || q.length < 2">查询</button>
++      </form>
++      <div class="mt-3 flex flex-wrap gap-2 text-sm">
++        <button v-for="k in kinds" :key="k.kind" type="button" class="rounded-full px-3 py-1 ring-1 ring-line hover:ring-grid" :class="{ 'bg-mark-soft': active === k.kind }" :disabled="busy" @click="run(k.kind)">{{ k.label }}<template v-if="k.count != null">（{{ k.count }}）</template></button>
++      </div>
++      <p v-if="error" role="alert" class="mt-3 rounded-xl bg-rose-50 p-3 text-sm text-rose-700">{{ error }}</p>
++      <template v-if="result">
++        <p class="mt-3 text-sm text-muted">{{ result.total ? `共 ${result.total} 户${result.total > result.items.length ? `，显示前 ${result.items.length} 户` : ''}` : '没有符合条件的子户' }}</p>
++        <div v-if="result.items.length" class="mt-2 overflow-x-auto">
++          <table class="w-full min-w-[640px] text-left text-sm">
++            <thead class="text-muted"><tr><th class="py-2 pr-3">序号</th><th class="pr-3">户号</th><th class="pr-3">用电地址</th><th class="pr-3 text-right">电量（度）</th><th class="pr-3 text-right">电费（元）</th><th>原件页</th></tr></thead>
++            <tbody>
++              <tr v-for="a in result.items" :key="a.seq" class="border-t border-line align-top">
++                <td class="py-2 pr-3">{{ a.seq }}</td>
++                <td class="pr-3">{{ a.account_no }}</td>
++                <td class="pr-3">{{ a.address }}<span v-if="a.supply_unit" class="block text-xs text-muted">{{ a.supply_unit }}</span></td>
++                <td class="pr-3 text-right">{{ a.kwh }}<span v-if="a.kwh_differs" class="block text-xs text-amber-700">电量列 {{ a.kwh_listed }}，与示数不一致</span><span v-if="a.meters.length > 1" class="block text-xs text-muted">{{ a.meters.length }} 块表</span></td>
++                <td class="pr-3 text-right">{{ a.fee ?? '—' }}</td>
++                <td>{{ a.kwh_page }}、{{ a.fee_page }}</td>
++              </tr>
++            </tbody>
++          </table>
++        </div>
++      </template>
++    </template>
++  </section>
++</template>
++<script setup>
++import { computed, ref } from 'vue'
++import { branchGroupAccounts } from '../api'
++const props = defineProps({ serviceId: { type: String, required: true }, summary: { type: Object, default: null } })
++const q = ref(''), busy = ref(false), error = ref(''), result = ref(null), active = ref('')
++const kinds = computed(() => [
++  { kind: 'top', label: '电费最高', count: null },
++  { kind: 'zero', label: '电量为 0', count: props.summary?.zero_kwh },
++  { kind: 'refund', label: '有退补', count: props.summary?.refund },
++  { kind: 'differs', label: '电量列与示数不一致', count: props.summary?.kwh_differs },
++])
++async function run(kind) {
++  busy.value = true; error.value = ''; active.value = kind
++  try { result.value = await branchGroupAccounts(props.serviceId, kind === 'search' ? q.value : '', kind) }
++  catch (e) { error.value = e.message; result.value = null }
++  finally { busy.value = false }
++}
++</script>
+diff --git a/frontend/src/demo/mockApi.js b/frontend/src/demo/mockApi.js
+index d9e933b..9b240fa 100644
+--- a/frontend/src/demo/mockApi.js
++++ b/frontend/src/demo/mockApi.js
+@@ -930,6 +930,7 @@ function branchActive(id) { const s = branchServices.get(id); if (!branchUser ||
+ export async function branchGet(id) { const s = branchActive(id); return { id, bill: { ...await getBill(s.billId), first_reading: clone(load(s.billId).first_reading), messages: clone(load(s.billId).messages) } } }
+ export const branchPage = (id) => pageUrl(branchActive(id).billId)
+ export async function branchCorrect(id, key, value) { return correctField(branchActive(id).billId, key, value) }
++export async function branchGroupAccounts() { return { total: 0, items: [] } }
+ export async function branchAsk(id, message) { return answer(branchActive(id).billId, message) }
+ const BRANCH_RECORD_KEY = 'bill-assistant-demo-branch-records-v1'
+ function savedBranchRows() { try { const r = JSON.parse(localStorage.getItem(BRANCH_RECORD_KEY) || '[]'); return Array.isArray(r) ? r : [] } catch { return [] } }
 diff --git a/frontend/src/views/admin/AdminIssuesView.vue b/frontend/src/views/admin/AdminIssuesView.vue
 index 4769575..fc1adb3 100644
 --- a/frontend/src/views/admin/AdminIssuesView.vue
@@ -551,3 +2348,51 @@ index 4769575..fc1adb3 100644
  async function loadFeedback() { try { feedback.value = (await adminFeedback(feedbackStatus.value, days)).items } catch (e) { showToast(e.message) } }
  async function handle(f, action) { try { await adminHandleFeedback(f.id, action); showToast('已更新'); loadFeedback() } catch (e) { showToast(e.message) } }
  async function toFaq(f) { await handle(f, 'faq'); router.push({ path: '/admin/knowledge-content', query: { kind: 'faq', question: f.question || '' } }) }
+diff --git a/frontend/src/views/staff/StaffWorkbench.vue b/frontend/src/views/staff/StaffWorkbench.vue
+index 105a65d..64e8f95 100644
+--- a/frontend/src/views/staff/StaffWorkbench.vue
++++ b/frontend/src/views/staff/StaffWorkbench.vue
+@@ -11,7 +11,7 @@
+       <!-- 与居民端解读页左侧保持一致 -->
+       <p v-if="pending.length" class="rounded-xl bg-paper px-4 py-3 text-sm">请先对照原件修正标记项；现场能重拍时重新上传。只有客户缺少完整页面或清晰原件且无法当场补齐时，才以“账单资料不完整”结束。</p>
+       <MobileReview :relation-issues="failedChecks.length > 0" :key="serviceId" ref="mobileReview" :fields="bill.fields || []" :pending="pending" :purged="bill.purged" :busy="saving" :error="reviewError" :save-field="saveReviewField" :reupload-fn="returnToUpload" @locate="locate" />
+-      <p v-if="isNonresident" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">{{ bill.bill_type === 'agriculture' ? '农业' : '工商业' }}账单试用：识别信息、费用构成和适用政策需人工核实，不能作为缴费依据。<template v-if="bill.first_reading?.policy"> 已匹配政策：{{ bill.first_reading.policy.name }}。</template></p>
++      <p v-if="isGroup" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">集团户账单试用：解读以第 1 页集团汇总为准；子户明细只在营业厅查询核对，不发送给智能问答模型，不能作为缴费依据。</p><p v-else-if="isNonresident" class="rounded-2xl bg-mark-soft px-4 py-3 text-sm">{{ bill.bill_type === 'agriculture' ? '农业' : '工商业' }}账单试用：识别信息、费用构成和适用政策需人工核实，不能作为缴费依据。<template v-if="bill.first_reading?.policy"> 已匹配政策：{{ bill.first_reading.policy.name }}。</template></p>
+       </div>
+       <section class="bill-overview">
+         <p v-if="inlineEditing" class="inline-correction-hint">点击虚线框里的数字修改，保存后重新核验</p>
+@@ -20,7 +20,7 @@
+         <p v-if="headline.pending" class="bill-fee-components">原件{{ headline.name }} {{ headline.original }} 元，补全明细后重算。</p>
+         <p v-if="headline.key === 'amount_due' && good('energy_fee')" class="bill-fee-components">本期电费 <InlineCorrection :field="good('energy_fee')" :editing="inlineEditing" :save-field="saveCorrection" /><template v-if="overviewBalance"> − 预存抵扣 <InlineCorrection :field="overviewBalance" :editing="inlineEditing" :save-field="saveCorrection" /></template></p>
+         <p v-else-if="headline.key === 'energy_fee' && good('due_date')" class="bill-fee-components">交费截止日期 {{ good('due_date').value }}</p>
+-        <div class="bill-metrics"><div><p>本期电量</p><b>{{ good('total_kwh')?.value || '待核对' }}</b><span v-if="good('total_kwh')"> 度</span></div><div><p>{{ isNonresident ? '功率因数' : '平均电价' }}</p><b>{{ isNonresident ? (good('power_factor')?.value ?? '待核对') : (avgPrice || '待核对') }}</b><span v-if="!isNonresident && avgPrice"> 元/度</span></div></div>
++        <div class="bill-metrics"><div><p>本期电量</p><b>{{ good('total_kwh')?.value || '待核对' }}</b><span v-if="good('total_kwh')"> 度</span></div><div><template v-if="isGroup"><p>总户数</p><b>{{ good('account_count')?.value ?? '待核对' }}</b><span v-if="good('account_count')"> 户</span></template><template v-else><p>{{ isNonresident ? '功率因数' : '平均电价' }}</p><b>{{ isNonresident ? (good('power_factor')?.value ?? '待核对') : (avgPrice || '待核对') }}</b><span v-if="!isNonresident && avgPrice"> 元/度</span></template></div></div>
+         <DayNightBar :editing="inlineEditing" :fields="fieldMap" :save-field="saveCorrection" v-if="showPeakValley" :peak="peakValley[0]" :valley="peakValley[1]" :total="good('total_kwh') ? Number(good('total_kwh').value) : undefined" />
+         <div class="bill-overview-note"><p>解读结果不代表缴费状态，缴费与业务办理请以网上国网或营业厅为准。</p></div>
+         <div v-if="!pending.length || editable.length" class="bill-overview-actions"><button type="button" v-if="!pending.length" class="bill-read-more" @click="chatPanel?.showIntro()">查看解读详情<ArrowDown :size="16" /></button><button type="button" v-if="editable.length" class="correction-action" :class="{ 'correction-action-done': inlineEditing }" :disabled="bill.purged || saving" @click="startCorrection"><Check v-if="inlineEditing" :size="16" aria-hidden="true" /><Pencil v-else :size="15" aria-hidden="true" />{{ inlineEditing ? '完成修正' : '修正数字' }}</button><button @click="locate(headline.key)"><Maximize2 :size="16" />核对原件</button><button type="button" :disabled="saving || chatState.pending" @click="returnToUpload">重新上传</button></div>
+@@ -34,6 +34,7 @@
+       <AnnualTierProgress v-if="showTierProgress" :progress="bill.first_reading.presentation.annual_progress" />
+       <section v-if="!isNonresident && !pending.length && !peakValley && usageItems.length" class="resident-card"><h2>用了多少电</h2><ItemList class="mt-2" :items="usageItems" :fields="fieldMap" @focus="locate" /></section>
+       <NonresidentFields :editing="inlineEditing" :save-field="saveCorrection" class="bill-fees" v-if="isNonresident && (!pending.length || hasUserCorrections)" :fields="bill.fields || []" @focus="locate" /><details v-if="!isNonresident && (!pending.length || hasUserCorrections)" class="bill-fee-disclosure" :open="billingDetailsOpen"><summary @click.prevent="toggleBillingDetails"><span>{{ billingDetailsOpen ? '收起计费明细' : '查看计费明细' }}</span><ChevronDown :size="18" /></summary><FeeBreakdown :editing="inlineEditing" :save-field="saveCorrection" class="bill-fees" :fields="fieldMap" :notes="calcNotes" :segments="bill.first_reading?.presentation?.segments || []" :show-hint="true" @focus="locate" /></details>
++      <GroupAccounts v-if="isGroup && !pending.length && !bill.purged" :service-id="serviceId" :summary="bill.group" />
+       <MeterReadings v-if="!isNonresident && !pending.length && bill.first_reading?.presentation?.meters?.length" :meters="bill.first_reading.presentation.meters" :segments="bill.first_reading.presentation.segments || []" />
+       <section v-if="!pending.length" ref="askSection" class="mobile-ask-entry" aria-label="继续追问"><div><h2>还有疑问？问问我</h2><p>回答以本次账单和已导入政策为依据</p></div><button v-if="recentTurn" type="button" class="mobile-recent-chat" aria-label="查看最近一轮对话及全部记录" @click="openMobileChat()"><span class="mobile-recent-label">最近一轮对话</span><span v-if="recentTurn.question" class="mobile-recent-question">{{ recentTurn.question }}</span><span class="mobile-recent-answer">{{ recentTurn.answer || (chatState.pending ? '正在回答…' : chatState.error ? '发送未完成，点击继续' : '点击继续查看对话') }}</span><span class="mobile-recent-link">查看全部对话 →</span></button><div class="mobile-ask-quick"><button v-for="q in (bill.first_reading?.suggested_questions || []).slice(0,3)" :key="q" type="button" @click="openMobileChat(q)">{{ q }}</button></div><button type="button" class="mobile-ask-input" @click="openMobileChat()">输入其他问题…</button></section>
+     </div>
+@@ -74,6 +75,7 @@ import { useBillWorkspace } from '../../useBillWorkspace'
+ const { workspace, billingDetailsOpen, toggleBillingDetails } = useBillWorkspace()
+ import { isTabletPortrait, usesCompactReview, usesCorrectionDialog } from '../../responsive'
+ import NonresidentFields from '../../components/NonresidentFields.vue'
++import GroupAccounts from '../../components/GroupAccounts.vue'
+ import {computed,nextTick,onBeforeUnmount,onMounted,provide,reactive,ref,watch} from 'vue'
+ import {useRouter} from 'vue-router'
+ import {ChevronDown,ArrowDown,Check,Pencil,ArrowRight,Camera,MapPin,Maximize2,FileText,FileUp,Folder,Image as ImageIcon,Maximize,MessageSquare,Search,Send,Sun,Upload,UserRound,Zap} from 'lucide-vue-next'
+@@ -146,7 +148,8 @@ function handleResize() {
+ 
+ const finishLabels={completed:'完成服务',incomplete_bill:'账单资料不完整',transferred:'转办（95598 / 工单）',aborted:'中止服务'}
+ let timer
+-const isNonresident=computed(()=>['agriculture','commercial_industrial'].includes(bill.value?.bill_type))
++const isGroup=computed(()=>bill.value?.bill_type==='group')
++const isNonresident=computed(()=>['agriculture','commercial_industrial','group'].includes(bill.value?.bill_type))
+ const fieldMap=computed(()=>effectiveFieldMap(bill.value))
+ const headline=computed(()=>feeHero(fieldMap.value, bill.value?.first_reading?.hero || {}))
+ const showTierProgress=computed(()=>{const progress=bill.value?.first_reading?.presentation?.annual_progress;return !isNonresident.value && !pending.value.length && progress?.annual!=null && !!progress.bounds})
