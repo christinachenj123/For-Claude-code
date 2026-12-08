@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>账单解读页 · 统一骨架草图</title>
+<style>
+  :root { --green:#063d34; --green2:#0b6b5a; --soft:#e6f4f1; --bg:#eef3f1; --ink:#1b2421; --muted:#64748b; --line:#e2e8f0; --yellow:#f5c542; --mark:#fff6d6; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--ink); }
+  header.top { background:var(--green); color:#fff; padding:14px 24px; display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+  header.top b { font-size:17px; }
+  .switch { display:flex; gap:6px; flex-wrap:wrap; }
+  .switch button { border:1px solid #ffffff55; background:transparent; color:#fff; border-radius:999px; padding:6px 14px; font-size:13px; cursor:pointer; }
+  .switch button.on { background:var(--yellow); color:var(--green); border-color:var(--yellow); font-weight:700; }
+  .note { max-width:1180px; margin:16px auto 0; padding:0 20px; font-size:13px; color:var(--muted); line-height:1.7; }
+  .page { max-width:1180px; margin:12px auto 40px; padding:0 20px; display:grid; grid-template-columns:minmax(0,1fr) 380px; gap:20px; align-items:start; }
+  .layer { position:relative; margin-bottom:16px; }
+  .tag { display:inline-flex; gap:6px; align-items:center; font-size:12px; color:var(--green2); font-weight:700; margin:0 0 6px 4px; }
+  .tag i { font-style:normal; background:var(--green2); color:#fff; border-radius:999px; width:18px; height:18px; display:inline-grid; place-items:center; font-size:11px; }
+  .tag em { font-style:normal; font-weight:400; color:var(--muted); }
+  .card { background:#fff; border-radius:18px; padding:20px; }
+  .card h2 { font-size:16px; margin-bottom:12px; display:flex; justify-content:space-between; align-items:baseline; gap:8px; }
+  .card h2 small { font-size:12px; font-weight:400; color:var(--muted); }
+  /* ① 基本信息 */
+  .hero { background:var(--green); color:#fff; border-radius:18px; padding:22px 24px; }
+  .hero .typeline { display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:13px; opacity:.9; }
+  .pill { border-radius:999px; padding:2px 10px; font-size:12px; background:#ffffff22; }
+  .pill.warn { background:var(--yellow); color:var(--green); font-weight:700; }
+  .money { display:flex; align-items:flex-end; gap:24px; flex-wrap:wrap; margin:14px 0 16px; }
+  .money p { font-size:13px; opacity:.85; }
+  .money b { font-size:40px; letter-spacing:-.5px; }
+  .money .due b { font-size:20px; }
+  .info { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 24px; border-top:1px solid #ffffff2a; padding-top:14px; font-size:13px; }
+  .info div { display:flex; gap:10px; min-width:0; }
+  .info span { opacity:.7; flex-shrink:0; width:56px; }
+  .info .missing { opacity:.6; font-style:italic; white-space:nowrap; }
+  /* ② 关键指标 */
+  .metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; }
+  .metric { background:#fff; border-radius:14px; padding:14px; }
+  .metric p { font-size:12px; color:var(--muted); }
+  .metric b { font-size:22px; display:block; margin-top:4px; }
+  .metric b small { font-size:12px; font-weight:400; color:var(--muted); }
+  .metric.special { outline:2px dashed var(--yellow); outline-offset:-2px; }
+  .metric .sub { font-size:11px; color:var(--muted); margin-top:2px; }
+  /* ③ 用能分析 */
+  ol.ana { list-style:none; display:grid; gap:12px; }
+  ol.ana h3 { font-size:14px; display:flex; align-items:center; gap:8px; }
+  ol.ana h3 span { width:20px; height:20px; border-radius:999px; background:var(--soft); color:var(--green2); font-size:12px; display:inline-grid; place-items:center; }
+  ol.ana p { padding-left:28px; margin-top:3px; font-size:14px; line-height:1.7; color:#334155; }
+  /* ④ ⑤ */
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  td { padding:9px 0; border-bottom:1px solid var(--line); }
+  td:last-child { text-align:right; font-variant-numeric:tabular-nums; }
+  tr.sub td:first-child { padding-left:16px; color:var(--muted); }
+  tr.total td { font-weight:700; border-bottom:none; }
+  details.card summary { cursor:pointer; font-weight:700; font-size:15px; list-style:none; display:flex; justify-content:space-between; }
+  details.card summary::after { content:"展开 ▾"; font-weight:400; font-size:13px; color:var(--muted); }
+  details[open].card summary::after { content:"收起 ▴"; }
+  details.card table { margin-top:12px; }
+  /* ⑥ 问答 */
+  .chat { position:sticky; top:16px; }
+  .bubble { background:var(--bg); border-radius:14px; padding:14px; font-size:14px; line-height:1.7; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin:12px 0; }
+  .chips span { border:1px solid var(--green2); color:var(--green2); border-radius:999px; padding:4px 10px; font-size:12px; }
+  .input { border:1px solid var(--line); border-radius:12px; padding:10px 12px; color:var(--muted); font-size:14px; }
+  .legend { background:var(--mark); border-radius:14px; padding:12px 14px; font-size:13px; line-height:1.8; margin-bottom:16px; }
+  .legend b { color:var(--green); }
+  @media (max-width: 860px) {
+    .page { grid-template-columns:1fr; padding:0 12px; }
+    .metrics { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .info { grid-template-columns:1fr; }
+    .money b { font-size:34px; }
+    .chat { position:static; }
+  }
+</style>
+</head>
+<body>
+<header class="top"><b>账单解读页 · 统一骨架草图</b>
+  <div class="switch" id="switch"></div>
+</header>
+<p class="note">草图说明：数据均为虚构，只用于看排版。切换上方的账单类型，可以看到①②③⑥的位置、名称和顺序始终不变，只有④费用明细随类型变化。黄色虚线框是各类型特有的第 4 个指标。手机上会变成单列，从上到下依次是①到⑥。</p>
+<main class="page">
+  <div id="left"></div>
+  <aside class="chat layer"><div class="tag"><i>6</i>问答 <em>所有类型相同</em></div>
+    <div class="card"><h2>账单问答 <small>回答以本账单和已导入政策为依据</small></h2>
+      <div class="bubble" id="intro"></div>
+      <div class="chips" id="chips"></div>
+      <div class="input">输入问题，回车发送</div>
+    </div>
+  </aside>
+</main>
+<script>
+const T = {
+  residential: {
+    name: '居民', typeName: '居民生活用电', category: '城镇居民生活用电',
+    headLabel: '本期应缴', head: '183.62', due: '2024-11-30', warn: null,
+    name_: '张**', acct: '32*******0001', addr: '江苏省**市**区示例路1号****', period: '2024-10-01 至 2024-10-31',
+    metrics: [['本期电量', '412', '度'], ['本期电费', '203.62', '元'], ['平均电价', '0.4942', '元/度'], ['阶梯档位', '第一档', '', '年累计 2005 度']],
+    heading: '用能分析',
+    ana: [['本期电量', ['您本期（2024年10月01日至10月31日）的电量为412千瓦时，较上期（2024年09月01日至09月30日）环比下降31.2%。']],
+          ['峰谷阶梯', ['您本期用电的峰谷分时比例为68.0%、32.0%，上期峰谷分时比例为62.5%、37.5%。', '您年度（2024年）累计电量为2005千瓦时，本期电量全部计入一档。']]],
+    feeTitle: '电费怎么算', fee: [['峰段 280 度 × 0.5583 元/度', '156.32'], ['谷段 132 度 × 0.3583 元/度', '47.30'], ['本期电费', '203.62', 'total'], ['预存抵扣', '−20.00'], ['本期应缴', '183.62', 'total']],
+    chips: ['峰谷电价是怎么算的？', '我现在在第几档？', '和上期比用电怎么样？']
+  },
+  ci: {
+    name: '工商业', typeName: '工商业用电', category: '大工业用电（两部制，10kV）',
+    headLabel: '本期应缴', head: '8037.87', due: '2024-11-11', warn: null,
+    name_: '示例**有限公司', acct: '32*******0002', addr: '江苏省**市**镇示例工业园****', period: '2024-10-01 至 2024-10-31',
+    metrics: [['本期电量', '8396', '度'], ['本期电费', '8037.87', '元'], ['平均电价', '0.9573', '元/度'], ['功率因数', '0.91', '', '考核标准 0.9']],
+    heading: '用能分析',
+    ana: [['本期电量', ['您本期的电量为8396千瓦时，较上期环比减少58.81%。']],
+          ['峰谷比例', ['您本期执行峰谷分时的电量为5336千瓦时，其中峰35.53%、平15.52%、谷48.95%。']],
+          ['功率因数', ['您本期电源台区示例1，实际功率因数为0.91，较上期减少0.08。', '您本期电源台区示例2，实际功率因数为0.6，较上期减少0.29，您的功率因数需达到0.9，建议做好无功补偿以达到功率因数标准。']],
+          ['最大需量', ['您本期的计费最大需量值为35千瓦，较上期环比减少-53.33%。']],
+          ['平均电价', ['您本期的平均电价0.9573元/千瓦时，较上期增长0.0093元/千瓦时。']]],
+    feeTitle: '费用构成（按受电点）', fee: [['受电点 1', '5581.93'], ['受电点 2', '2455.94'], ['其中：市场化购电费', '3920.11', 'sub'], ['其中：输配电费', '2311.40', 'sub'], ['其中：功率因数调整电费', '862.77', 'sub'], ['本期电费', '8037.87', 'total']],
+    chips: ['功率因数调整电费是什么？', '各受电点电费多少？', '和上期比电量怎么样？']
+  },
+  group: {
+    name: '集团户', typeName: '集团户（营业厅）', category: '多类别（集团汇总）',
+    headLabel: '本期应缴', head: '2331703.56', due: '2024-11-21', warn: null,
+    name_: '示例通信**公司', acct: '99*******0001', addr: null, period: '2024-10-01 至 2024-10-31',
+    metrics: [['本期电量', '3147324', '度'], ['本期电费', '2331703.56', '元'], ['平均电价', '0.7409', '元/度'], ['总户数', '1486', '户', '较上期减少 4 户']],
+    heading: '用能分析',
+    ana: [['本期电量', ['您本期的电量为3147324千瓦时，较上期环比减少0.17%。']],
+          ['本期户数', ['您本期的用电总户数为1486户，较上期减少4户。']],
+          ['平均电价', ['您本期的平均电价为0.7409元/千瓦时，较上期减少0.0115元/千瓦时。']]],
+    feeTitle: '子户明细核对', fee: [['明细户数', '1486 户'], ['明细电量合计', '与汇总一致'], ['明细电费合计', '与汇总一致'], ['本期电量为 0 的子户', '75 户'], ['可按户号或地址查询子户', '查询 ›', 'total']],
+    chips: ['电费最高的子户有哪些？', '户号 ****1234 的电费', '和上期比户数怎么样？']
+  },
+  generation: {
+    name: '分布式发电', typeName: '分布式发电（结算单）', category: '光伏发电 · 自发自用余电上网',
+    headLabel: '本期结算金额', head: '931.00', due: null, warn: '结算给您的金额，不是应缴电费',
+    name_: '李**', acct: '32*******0003', addr: '江苏省**市**村示例组****', period: '2024-08-01 至 2024-08-31',
+    metrics: [['上网电量', '1000', '度'], ['上网电费', '391.00', '元'], ['上网电价', '0.391', '元/度'], ['发电补助', '540.00', '元', '补助电量 3000 度']],
+    heading: '电量分析',
+    ana: [['本期电量', ['您本期（2024年08月01日至08月31日）的上网结算电量为1000千瓦时，较上期降低12.5%。']],
+          ['累计电量', ['截止2024年08月31日，您年度（2024年）累计上网电量为8000千瓦时。']]],
+    feeTitle: '结算金额构成', fee: [['上网电费：1000 度 × 0.391 元/度', '391.00'], ['发电补助：3000 度 × 0.18 元/度', '540.00'], ['结算金额', '931.00', 'total']],
+    chips: ['结算金额是怎么算出来的？', '发电补助是多少？', '和上期比上网电量怎么样？']
+  }
+};
+const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+const miss = '<span class="missing">本账单未列示</span>';
+function render(k) {
+  const t = T[k];
+  document.querySelectorAll('#switch button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
+  document.getElementById('left').innerHTML = `
+  <div class="legend"><b>阅读顺序：</b>先看①交多少钱、什么时候交 → ②本期用了多少电、电价高不高 → ③供电公司在账单上给出的分析 → ④钱是怎么算出来的 → ⑤电表读数（一般不用看，默认收起）。</div>
+  <section class="layer"><div class="tag"><i>1</i>账单基本信息 <em>所有类型位置、名称、顺序相同；缺失项写明“本账单未列示”</em></div>
+    <div class="hero">
+      <div class="typeline"><span class="pill">${esc(t.typeName)}</span>${t.warn ? `<span class="pill warn">${esc(t.warn)}</span>` : ''}</div>
+      <div class="money"><div><p>${esc(t.headLabel)}（元）</p><b>${esc(t.head)}</b></div><div class="due"><p>交费截止日期</p><b>${t.due ? esc(t.due) : '本账单未列示'}</b></div></div>
+      <div class="info">
+        <div><span>户名</span>${esc(t.name_)}</div><div><span>户号</span>${esc(t.acct)}</div>
+        <div><span>账期</span>${esc(t.period)}</div><div><span>用电类别</span>${esc(t.category)}</div>
+        <div style="grid-column:1/-1"><span>用电地址</span>${t.addr ? esc(t.addr) : miss}</div>
+      </div>
+    </div></section>
+  <section class="layer"><div class="tag"><i>2</i>本期关键指标 <em>前 3 项固定，第 4 项（黄框）按类型</em></div>
+    <div class="metrics">${t.metrics.map((m, i) => `<div class="metric${i === 3 ? ' special' : ''}"><p>${esc(m[0])}</p><b>${esc(m[1])} <small>${esc(m[2])}</small></b>${m[3] ? `<div class="sub">${esc(m[3])}</div>` : ''}</div>`).join('')}</div></section>
+  <section class="layer"><div class="tag"><i>3</i>${esc(t.heading)} <em>所有类型都有，原件原文逐条照录</em></div>
+    <div class="card"><h2>${esc(t.heading)} <small>摘自账单原件右侧，原文照录</small></h2>
+      <ol class="ana">${t.ana.map((a, i) => `<li><h3><span>${i + 1}</span>${esc(a[0])}</h3>${a[1].map(p => `<p>${esc(p)}</p>`).join('')}</li>`).join('')}</ol></div></section>
+  <section class="layer"><div class="tag"><i>4</i>${esc(t.feeTitle)} <em>唯一随类型变化的一层</em></div>
+    <div class="card"><h2>${esc(t.feeTitle)} <small>点击金额可定位到原件</small></h2>
+      <table>${t.fee.map(r => `<tr class="${r[2] || ''}"><td>${esc(r[0])}</td><td>${esc(r[1])}</td></tr>`).join('')}</table></div></section>
+  <section class="layer"><div class="tag"><i>5</i>电量与示数 <em>默认收起</em></div>
+    <details class="card"><summary>电表示数与计费电量</summary>
+      <table><tr><td>电能表 ****01 正向有功（总）</td><td>上期 447.82 → 本期 489.39</td></tr><tr><td>倍率 × 抄见电量</td><td>1 × 42</td></tr><tr class="total"><td>计费电量</td><td>42 度</td></tr></table></details></section>`;
+  document.getElementById('intro').textContent = `这是一份${t.typeName.replace(/（.*）/, '')}账单。${t.headLabel} ${t.head} 元${t.due ? `，请在 ${t.due} 前交清` : ''}。下面依次是本期指标、账单上的${t.heading}和费用明细，有疑问可以直接问我。`;
+  document.getElementById('chips').innerHTML = t.chips.map(c => `<span>${esc(c)}</span>`).join('');
+}
+document.getElementById('switch').innerHTML = Object.entries(T).map(([k, t]) => `<button data-k="${k}">${t.name}</button>`).join('');
+document.querySelectorAll('#switch button').forEach(b => b.onclick = () => render(b.dataset.k));
+render('residential');
+</script>
+</body>
+</html>
