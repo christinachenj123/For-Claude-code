@@ -1,3 +1,50 @@
+diff --git a/Dockerfile b/Dockerfile
+index 6956358..a2780ca 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -8,6 +8,8 @@ WORKDIR /web
+ COPY frontend/package.json frontend/package-lock.json ./
+ RUN npm ci
+ COPY frontend/ ./
++# 前端引用了后端的话术文本和问答词表（相对路径 ../backend/...），一并复制
++COPY backend/app/modules/content/ /backend/app/modules/content/
+ RUN npm run build
+ 
+ FROM python:3.12-slim AS app
+diff --git a/README.md b/README.md
+index 6117ae5..b557674 100644
+--- a/README.md
++++ b/README.md
+@@ -28,6 +28,29 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
+ 
+ 另启进程运行python -m app.worker.main。生产配置与容器部署见deploy/.env.example、deploy/docker-compose.yml及开发说明第11章。初版数据库迁移到0012。
+ 
++## 本地预览（Docker）
++
++在自己电脑上用真实账单查看排版和功能，需要已安装 Docker（Docker Desktop 即可）。账单只保存在本机的 Docker 数据卷里。
++
++```bash
++cd deploy
++docker compose -f docker-compose.preview.yml up -d --build
++```
++
++首次构建需要下载基础镜像和依赖，约 5–10 分钟。启动后打开 http://localhost:8000 ，预览账号的密码均为 Preview2026：
++
++| 入口 | 地址 | 账号 |
++|---|---|---|
++| 居民端 | http://localhost:8000/login | resident |
++| 营业厅 | http://localhost:8000/staff/login | staff（工作人员）、manager（营业厅负责人） |
++| 管理后台 | http://localhost:8000/admin/login | admin |
++
++- 改了代码后重新执行上面的 `up -d --build`，刷新页面即可看到改动；数据和账号保留。
++- 查看日志：`docker compose -f docker-compose.preview.yml logs -f web`
++- 停止：`docker compose -f docker-compose.preview.yml down`；连同上传的账单和账号一起清空：加 `-v`。
++- 预览环境不接大模型，追问只走本地规则和已发布问答；居民电价政策需在管理后台“政策”中导入后才会核对单价。
++- 只监听本机 127.0.0.1:8000，同一网络的其他电脑访问不到；不要用这份配置部署生产（生产见 deploy/docker-compose.yml）。
++
+ ## 单文件演示
+ 
+ 在frontend目录执行npm run build:demo、npm run build:demo-admin、npm run build:demo-staff，分别输出dist-demo、dist-demo-admin、dist-demo-staff中的index.html。居民演示任意账号及6位以上密码；工作账号staff / demo123456，后台账号admin / demo123456。上述账号只适用于模拟演示，正式系统需创建。
 diff --git a/backend/app/api/admin_manage.py b/backend/app/api/admin_manage.py
 index 0c505c3..ef0cb90 100644
 --- a/backend/app/api/admin_manage.py
@@ -1411,6 +1458,73 @@ index 56d4146..dd9ab7b 100644
          return fields, conflicts
  
      def layout(self, rows: list[Row]) -> dict | None:
+diff --git a/backend/app/cli.py b/backend/app/cli.py
+index eae1351..46ff441 100644
+--- a/backend/app/cli.py
++++ b/backend/app/cli.py
+@@ -8,6 +8,8 @@
+   python -m app.cli verify-audit
+ 立即执行一次数据留存清理：
+   python -m app.cli purge-records
++建立本地预览账号（仅非生产环境，重复执行不会重复创建）：
++  python -m app.cli seed-preview
+ """
+ from __future__ import annotations
+ 
+@@ -46,7 +48,11 @@ def main(argv=None) -> None:
+     sub.add_parser("purge-guests", help="删除旧访客账号、账单及相关数据；执行前停止 Web 和 worker")
+     sub.add_parser("verify-audit")
+     sub.add_parser("purge-records")
++    sub.add_parser("seed-preview", help="本地预览：建立居民、营业厅、管理后台演示账号（生产环境拒绝执行）")
+     args = ap.parse_args(argv)
++    if args.cmd == "seed-preview":
++        seed_preview()
++        return
+ 
+     with session_scope() as db:
+         if args.cmd == "verify-audit":
+@@ -81,6 +87,41 @@ def main(argv=None) -> None:
+     print("账号操作已完成")
+ 
+ 
++# 本地预览账号：密码固定写在这里和 README 里，只用于本机预览，生产环境拒绝创建。
++PREVIEW_PASSWORD = "Preview2026"
++PREVIEW_ACCOUNTS = [
++    ("居民端", "http://localhost:8000/login", "resident"),
++    ("营业厅", "http://localhost:8000/staff/login", "staff"),
++    ("营业厅负责人", "http://localhost:8000/staff/login", "manager"),
++    ("管理后台", "http://localhost:8000/admin/login", "admin"),
++]
++
++
++def seed_preview() -> None:
++    from app.core.config import get_settings
++    from app.models import BranchOutlet, BranchWorker, User
++    from app.modules.auth import identity
++    if get_settings().env == "prod":
++        sys.exit("生产环境（BA_ENV=prod）不能建立预览账号")
++    with session_scope() as db:
++        if not db.scalar(select(AdminUser).where(AdminUser.username == "admin")):
++            db.add(AdminUser(username="admin", display_name="预览管理员", role="admin",
++                             password_hash=admin.hash_password(PREVIEW_PASSWORD), totp_secret=""))
++        outlet = db.scalar(select(BranchOutlet).where(BranchOutlet.name == "预览营业厅"))
++        if outlet is None:
++            outlet = BranchOutlet(name="预览营业厅", district="预览区县")
++            db.add(outlet)
++            db.flush()
++        for username, name, role in (("staff", "预览工作人员", "staff"), ("manager", "预览负责人", "branch_manager")):
++            if not db.scalar(select(BranchWorker).where(BranchWorker.username == username)):
++                db.add(BranchWorker(username=username, display_name=name, outlet_id=outlet.id, role=role,
++                                    password_hash=identity.hash_password(PREVIEW_PASSWORD), totp_secret=""))
++        if not db.scalar(select(User).where(User.username == "resident")):
++            db.add(User(username="resident", password_hash=identity.hash_password(PREVIEW_PASSWORD)))
++    print("本地预览账号（密码均为 " + PREVIEW_PASSWORD + "）：")
++    for label, url, username in PREVIEW_ACCOUNTS:
++        print(f"  {label}：账号 {username}，入口 {url}")
++
+ 
+ if __name__ == "__main__":
+     main()
 diff --git a/backend/app/core/config.py b/backend/app/core/config.py
 index 2ccc188..937d642 100644
 --- a/backend/app/core/config.py
@@ -3070,6 +3184,41 @@ index 0000000..f829a70
 +    details = {d["label"]: d["text"] for d in bill["first_reading"]["presentation"]["details"]}
 +    assert f"合计即结算金额 {total} 元" in details["结算金额构成"] and "累计上网电量" in details["电量分析"]
 +    assert ("补助电价为 0" in details["结算金额构成"]) == (word == "分布式绿电")
+diff --git a/backend/tests/test_preview_seed.py b/backend/tests/test_preview_seed.py
+new file mode 100644
+index 0000000..9de38fa
+--- /dev/null
++++ b/backend/tests/test_preview_seed.py
+@@ -0,0 +1,29 @@
++"""本地预览账号：可重复执行；生产环境拒绝创建。"""
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy import func, select
++
++from app import cli
++from app.core.config import get_settings
++from app.core.db import session_scope
++from app.main import app
++from app.models import AdminUser, BranchWorker, User
++
++
++def test_seed_preview_is_idempotent_and_accounts_log_in():
++    cli.main(["seed-preview"])
++    cli.main(["seed-preview"])
++    with session_scope() as db:
++        assert db.scalar(select(func.count()).select_from(AdminUser).where(AdminUser.username == "admin")) == 1
++        assert db.scalar(select(func.count()).select_from(BranchWorker).where(BranchWorker.username.in_(["staff", "manager"]))) == 2
++        assert db.scalar(select(func.count()).select_from(User).where(User.username == "resident")) == 1
++    pw = cli.PREVIEW_PASSWORD
++    assert TestClient(app).post("/api/branch/login", json={"username": "staff", "password": pw}).status_code == 200
++    assert TestClient(app).post("/api/auth/login", json={"username": "resident", "password": pw}).status_code == 200
++
++
++def test_seed_preview_refused_in_production(monkeypatch):
++    monkeypatch.setattr(get_settings(), "env", "prod")
++    with pytest.raises(SystemExit) as e:
++        cli.main(["seed-preview"])
++    assert "生产环境" in str(e.value)
 diff --git a/backend/tests/test_security_fixes.py b/backend/tests/test_security_fixes.py
 new file mode 100644
 index 0000000..e71f44c
@@ -3198,6 +3347,66 @@ index e792f33..3b4fffc 100644
  # 结构化记录留存（天，待业务与合规确认）
  BA_RECORD_RETENTION_DAYS=365
  BA_USAGE_RETENTION_DAYS=730
+diff --git a/deploy/docker-compose.preview.yml b/deploy/docker-compose.preview.yml
+new file mode 100644
+index 0000000..6111cc6
+--- /dev/null
++++ b/deploy/docker-compose.preview.yml
+@@ -0,0 +1,54 @@
++# 本地预览：只起数据库和一个 Web 进程，用真实账单查看排版和功能。不用于生产。
++#
++#   cd deploy
++#   docker compose -f docker-compose.preview.yml up -d --build
++#   打开 http://localhost:8000
++#
++# 与生产部署（docker-compose.yml）的区别：
++# - 不需要 .env、证书和 nginx；只监听本机 127.0.0.1:8000，同一网络的其他电脑访问不到
++# - 识别任务在 Web 进程里直接处理（BA_INLINE_JOBS），不单独起 worker
++# - BA_ENV=dev：Cookie 不要求 HTTPS；非居民账单居民端、营业厅都开放
++# - 启动时自动执行数据库迁移，并建立预览账号（见 README“本地预览”）
++# - 不接大模型：追问只走本地规则和已发布问答
++#
++# 改了代码后：docker compose -f docker-compose.preview.yml up -d --build
++# 查看日志：  docker compose -f docker-compose.preview.yml logs -f web
++# 停止：      docker compose -f docker-compose.preview.yml down      （数据保留）
++# 清空数据：  docker compose -f docker-compose.preview.yml down -v   （删除上传的账单和账号）
++name: bill-assistant-preview
++
++services:
++  db:
++    image: postgres:16
++    environment:
++      POSTGRES_USER: bill
++      POSTGRES_PASSWORD: preview
++      POSTGRES_DB: bill
++    volumes: [pgdata:/var/lib/postgresql/data]
++    healthcheck:
++      test: ["CMD-SHELL", "pg_isready -U bill"]
++      interval: 3s
++      retries: 30
++
++  web:
++    build: { context: .., dockerfile: Dockerfile }
++    image: bill-assistant:preview
++    environment:
++      TZ: Asia/Shanghai
++      BA_ENV: dev
++      BA_DATABASE_URL: postgresql+psycopg://bill:preview@db:5432/bill
++      BA_SECRET_KEY: local-preview-only-not-for-production-use
++      BA_INLINE_JOBS: "true"
++      BA_OCR_ENGINE: tesseract
++      BA_NONRESIDENTIAL_CHANNELS: resident,branch
++      BA_RETENTION_DAYS: "30"
++    volumes:
++      - files:/data/files
++    ports: ["127.0.0.1:8000:8000"]
++    command: ["sh", "-c", "alembic upgrade head && python -m app.cli seed-preview && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
++    depends_on:
++      db: { condition: service_healthy }
++
++volumes:
++  pgdata:
++  files:
 diff --git "a/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\205\215\347\275\256\351\241\271\346\270\205\345\215\225.csv" "b/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\205\215\347\275\256\351\241\271\346\270\205\345\215\225.csv"
 index 8f0c925..90b1185 100644
 --- "a/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\351\205\215\347\275\256\351\241\271\346\270\205\345\215\225.csv"
@@ -3274,6 +3483,19 @@ index 874c49f..4e8b38c 100644
  export const branchAsk = (id, message) => request('POST', `/api/branch/services/${id}/chat`, { message })
  export const branchFinish = (id, status, reason = null, note = null) => request('POST', `/api/branch/services/${id}/finish`, { status, reason, note })
  export const branchReport = (days, offset = 0) => request('GET', `/api/branch/report?days=${days}&offset=${offset}`)
+diff --git a/frontend/src/components/ChatPanel.vue b/frontend/src/components/ChatPanel.vue
+index 666c7db..2359a30 100644
+--- a/frontend/src/components/ChatPanel.vue
++++ b/frontend/src/components/ChatPanel.vue
+@@ -2,7 +2,7 @@
+   <section class="resident-chat" :class="{ 'chat-await-review': reviewPending, 'chat-reference': referenceLayout, 'mobile-chat-open': mobileOpen }" :role="mobileOpen ? 'dialog' : undefined" :aria-modal="mobileOpen ? 'true' : undefined" tabindex="-1" aria-label="账单问答">
+     <header class="chat-heading"><span class="chat-brand"><Zap :size="18" /></span><div><h2>账单问答</h2><p class="chat-heading-default">回答以您的账单和已导入政策为依据</p><p v-if="mobileOpen" class="mobile-chat-subtitle">{{ billPeriod || '账期待核对' }}账单<template v-if="billAmount != null"> · {{ calculated ? '试算' : '' }}{{ billAmountLabel }} {{ billAmount }} 元</template></p></div><button v-if="mobileOpen" class="mobile-chat-close" aria-label="收起" @click="$emit('close-mobile')"><ChevronDown :size="18" /></button><span v-if="reviewed" class="chat-reviewed">✓ 已核对</span><button v-if="reviewed" class="chat-review-edit" @click="$emit('edit-review')">修改</button></header>
+     <div ref="list" class="chat-messages" @scroll="onMessageScroll" aria-live="polite">
+-      <div ref="introMessage" class="chat-message chat-message-bot"><span class="chat-avatar"><Zap :size="16" /></span><div class="chat-message-body"><p class="chat-intro-label">首次解读</p><div class="chat-bubble"><p>{{ intro || '已识别为居民电费账单。' }}</p><p class="mt-3">{{ calculated ? '以下按修正后的数字计算：' : '以下内容依据账单中已确认的信息整理：' }}</p><ul class="mt-3 space-y-2"><li v-for="item in details" :key="item.label" :class="{ 'chat-detail-highlight': item.highlight, [`chat-detail-${item.highlight}`]: item.highlight }">· <b>{{ item.label }}：</b>{{ item.text }}</li></ul><p class="mt-4 chat-intro-question">还有疑问可以直接问我，例如“峰谷电价是怎么算的？”</p></div><details v-if="internalEvidence && policy?.name" class="mt-2 text-xs leading-relaxed text-grid"><summary class="font-medium">查看账期政策资料</summary><div class="mt-2 space-y-1 text-muted"><p>{{ policyText }}</p><p>适用政策：{{ policy.name }}<template v-if="policy.effective_from">（{{ policy.effective_from }} 起）</template></p><p v-if="policy.source_name || policy.source">依据：{{ policy.source_name || policy.source }}</p></div></details></div></div>
++      <div ref="introMessage" class="chat-message chat-message-bot"><span class="chat-avatar"><Zap :size="16" /></span><div class="chat-message-body"><p class="chat-intro-label">首次解读</p><div class="chat-bubble"><p>{{ intro || '已识别为居民电费账单。' }}</p><p class="mt-3">{{ calculated ? '以下按修正后的数字计算：' : '以下内容依据账单中已确认的信息整理：' }}</p><ul class="mt-3 space-y-2"><li v-for="item in details" :key="item.label" :class="{ 'chat-detail-highlight': item.highlight, [`chat-detail-${item.highlight}`]: item.highlight }">· <b>{{ item.label }}：</b>{{ item.text }}</li></ul><p class="mt-4 chat-intro-question">还有疑问可以直接问我，例如“{{ (suggestions?.[0] || '峰谷电价是怎么算的？').replace(/[？?]$/, '') }}？”</p></div><details v-if="internalEvidence && policy?.name" class="mt-2 text-xs leading-relaxed text-grid"><summary class="font-medium">查看账期政策资料</summary><div class="mt-2 space-y-1 text-muted"><p>{{ policyText }}</p><p>适用政策：{{ policy.name }}<template v-if="policy.effective_from">（{{ policy.effective_from }} 起）</template></p><p v-if="policy.source_name || policy.source">依据：{{ policy.source_name || policy.source }}</p></div></details></div></div>
+       <div v-for="m in messages" :key="m.id" class="chat-message" :class="m.role === 'user' ? 'chat-message-user' : 'chat-message-bot'">
+         <span v-if="m.role === 'assistant'" class="chat-avatar"><Zap :size="16" /></span>
+         <div class="chat-message-body"><p class="chat-bubble">{{ m.content }}</p>
 diff --git a/frontend/src/components/GroupAccounts.vue b/frontend/src/components/GroupAccounts.vue
 new file mode 100644
 index 0000000..af72fdf
