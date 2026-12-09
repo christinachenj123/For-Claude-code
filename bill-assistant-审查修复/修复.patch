@@ -501,11 +501,14 @@ index 0000000..f748078
 +    body = "\n".join(f"{it['no']}.{it['title']}：" + "".join(it["paragraphs"]) for it in items)
 +    return f"账单原件右侧“{heading}”写明：\n{body}\n以上为原件原文；与上期的比较由供电公司在账单中给出，本系统不另行推算。"
 diff --git a/backend/app/billtypes/base.py b/backend/app/billtypes/base.py
-index c84ff95..d73b9b8 100644
+index c84ff95..698f134 100644
 --- a/backend/app/billtypes/base.py
 +++ b/backend/app/billtypes/base.py
-@@ -16,6 +16,37 @@ NUM = r"(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)"
+@@ -14,8 +14,40 @@ from app.modules.recognize.types import ExtractedField, Row
+ 
+ NUM = r"(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)"
  # 账单表头同一行里紧跟在地址、户名后面的其他栏目标签；取值到这些标签前为止。
++UNIT_PAREN = r"[(（]\s*(?:元|千瓦时|kW\s*[·.]?\s*h|kWh|度|千瓦|kW|元/千瓦时|元/kW\s*[·.]?\s*h)\s*[)）]"
  HEADER_LABELS = r"供电服务单位|供电单位|服务单位|用电类别|电压等级|市场化属性|交费截止日期|缴费截止日期|总户数"
  
 +# 网上国网账单备注里固定印着各类电费的构成公式（“工商业电费=…；居民电费=…；农业电费=…”），
@@ -542,6 +545,21 @@ index c84ff95..d73b9b8 100644
  
  @dataclass
  class FieldSpec:
+@@ -36,11 +68,12 @@ class FieldSpec:
+             "address": rf"(\S.{{1,60}}?)(?=\s*(?:{HEADER_LABELS})|\s*$)",
+             "tier": r"(第?[一二三123]\s*档)",
+             "period": (r"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*月?(?:\s*[\-/.]?\s*\d{1,2}(?!\d)\s*日?)?"
+-                       r"(?:\s*(?:至|~|—|-)\s*\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]?\s*\d{1,2}\s*日?)?)"),
++                       r"(?:\s*(?:至|到|~|～|—|–|−|-)\s*\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]?\s*\d{1,2}\s*日?)?)"),
+         }[self.kind]
+ 
+     def regex(self) -> re.Pattern:
+-        return re.compile(rf"(?:{'|'.join(self.labels)})\s*:?\s*{self.value_pattern()}")
++        # 名称后可带单位括号，如网上国网 App 的“本期电量（千瓦时）735”“本期电费（元）362”
++        return re.compile(rf"(?:{'|'.join(self.labels)})(?:\s*{UNIT_PAREN})?\s*:?\s*{self.value_pattern()}")
+ 
+ 
+ @dataclass
 diff --git a/backend/app/billtypes/composition.py b/backend/app/billtypes/composition.py
 new file mode 100644
 index 0000000..aad62e2
@@ -2867,6 +2885,42 @@ index 59ccd68..15aa21b 100644
      return segs
  
  
+diff --git a/backend/app/modules/recognize/validation.py b/backend/app/modules/recognize/validation.py
+index eca0d51..0313f17 100644
+--- a/backend/app/modules/recognize/validation.py
++++ b/backend/app/modules/recognize/validation.py
+@@ -3,6 +3,9 @@ import re
+ from datetime import date
+ from decimal import Decimal, InvalidOperation
+ 
++DATE = r"\d{4}\s*[年/.\-]\s*\d{1,2}\s*[月/.\-]\s*\d{1,2}\s*日?"
++RANGE_SEP = r"(?:至|到|~|～|—|–|−|-)"
++
+ 
+ def normalize_date(value: str, month_only: bool = False) -> str:
+     text = value.strip()
+@@ -12,16 +15,17 @@ def normalize_date(value: str, month_only: bool = False) -> str:
+             y, mo = map(int, m.groups())
+             date(y, mo, 1)
+             return f"{y}年{mo}月"
+-        parts = re.split(r"至|~|～|—", text)
+-        if len(parts) == 2:
+-            dates = [normalize_date(x) for x in parts]
++        # 起止日期之间可能是“至”，也可能是连字符（网上国网 App：2026/07/01-2026/07/31）
++        m = re.fullmatch(rf"({DATE})\s*{RANGE_SEP}\s*({DATE})", text)
++        if m:
++            dates = [normalize_date(x) for x in m.groups()]
+             nums = [tuple(map(int, re.findall(r"\d+", x))) for x in dates]
+             if nums[0] > nums[1]:
+                 raise ValueError("账期开始日期不能晚于结束日期")
+             return "至".join(dates)
+     m = re.fullmatch(r"(\d{4})[年/.-](\d{1,2})[月/.-](\d{1,2})日?", text)
+     if not m:
+-        raise ValueError("请输入有效日期，如 2026-11-25" if not month_only else "请输入账期，如 2026年10月，或完整起止日期（用“至”分隔）")
++        raise ValueError("请输入有效日期，如 2026-11-25" if not month_only else "请输入账期，如 2026年10月，或完整起止日期（如 2026-07-01至2026-07-31）")
+     y, mo, day = map(int, m.groups())
+     date(y, mo, day)
+     return f"{y}年{mo}月{day}日"
 diff --git a/backend/app/modules/reconcile/__init__.py b/backend/app/modules/reconcile/__init__.py
 index e69de29..75c4846 100644
 --- a/backend/app/modules/reconcile/__init__.py
@@ -3609,6 +3663,43 @@ index 480e42d..a498e9e 100644
      bill = upload(client, sample("demo_pdf_text.pdf"))
      assert bill["stage"] == "done" and bill["status"] == "ok"
      assert bill["text_source"] == "pdf_text"
+diff --git a/backend/tests/test_app_screenshot_layout.py b/backend/tests/test_app_screenshot_layout.py
+new file mode 100644
+index 0000000..eef1a36
+--- /dev/null
++++ b/backend/tests/test_app_screenshot_layout.py
+@@ -0,0 +1,31 @@
++"""网上国网 App 账单截图的写法：账期用连字符连接起止日期，名称后带单位括号。全部数字虚构。"""
++import pytest
++
++from app.billtypes.residential import SPECS
++from app.modules.recognize.extract import extract_labeled
++from app.modules.recognize.rows import group_rows
++from app.modules.recognize.types import Segment
++from app.modules.recognize.validation import validate_value
++
++
++@pytest.mark.parametrize("raw", ["2026/07/01-2026/07/31", "2026/07/01–2026/07/31", "2026/07/01 - 2026/07/31",
++                                 "2026-07-01-2026-07-31", "2026年7月1日至2026年7月31日", "2026.07.01~2026.07.31"])
++def test_period_range_accepts_hyphen_and_other_separators(raw):
++    assert validate_value("period", raw) == "2026年7月1日至2026年7月31日"
++
++
++def test_period_range_rejects_reversed_or_broken():
++    with pytest.raises(ValueError):
++        validate_value("period", "2026/07/31-2026/07/01")
++    with pytest.raises(ValueError):
++        validate_value("period", "2026/07/01-2026/07")
++
++
++def test_app_labels_with_unit_in_brackets():
++    lines = ["账单周期：2026/07/01-2026/07/31", "交费截止日期：2026/08/31", "本期电量（千瓦时） 120", "本期电费（元） 60.5"]
++    segs = [Segment(t, (0.05, 0.1 + i * 0.05, 0.9, 0.12 + i * 0.05), 0.99, 0) for i, t in enumerate(lines)]
++    fields, _ = extract_labeled(group_rows(segs), SPECS, "ocr")
++    assert fields["period"].value == "2026/07/01-2026/07/31"
++    assert validate_value("period", fields["period"].value) == "2026年7月1日至2026年7月31日"
++    assert fields["total_kwh"].value == "120"
++    assert fields["energy_fee"].value == "60.5"
 diff --git a/backend/tests/test_branch.py b/backend/tests/test_branch.py
 index 7effeeb..482e94f 100644
 --- a/backend/tests/test_branch.py
@@ -63419,7 +63510,7 @@ index 0ef7ed0..fc38a43 100644
                  },
                  "type": "array"
 diff --git "a/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\346\272\220\347\240\201\346\226\207\344\273\266\346\214\207\347\272\271.json" "b/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\346\272\220\347\240\201\346\226\207\344\273\266\346\214\207\347\272\271.json"
-index 2bc2e73..908e952 100644
+index 2bc2e73..5601011 100644
 --- "a/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\346\272\220\347\240\201\346\226\207\344\273\266\346\214\207\347\272\271.json"
 +++ "b/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\346\272\220\347\240\201\346\226\207\344\273\266\346\214\207\347\272\271.json"
 @@ -1,13 +1,13 @@
@@ -63505,8 +63596,8 @@ index 2bc2e73..908e952 100644
        "path": "backend/app/billtypes/base.py",
 -      "sha256": "23d5ccec9e53ccc38570d07c7248e4973dc48e00ad96fc10f04f59a159973a45",
 -      "bytes": 3329
-+      "sha256": "be8aa02f04fc88d0d1733ca071fe96a85285ee16c11366a62cf2d40268af1d47",
-+      "bytes": 4762
++      "sha256": "78ad12f26a7185832cc6548f46b686af5056fa8072c49982c0d227b63351da6e",
++      "bytes": 5048
 +    },
 +    {
 +      "path": "backend/app/billtypes/composition.py",
@@ -63532,8 +63623,8 @@ index 2bc2e73..908e952 100644
 +    },
 +    {
 +      "path": "backend/app/billtypes/readings.py",
-+      "sha256": "7eedbf345d25c64f7a8c3616c89be930b928192da79edff9a071de899f2bcf28",
-+      "bytes": 8991
++      "sha256": "673bf6edc00979a05253bad25903271efb7bf9422b915e189080c9e5defb192f",
++      "bytes": 9008
      },
      {
        "path": "backend/app/billtypes/residential.py",
@@ -63714,7 +63805,14 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "backend/app/modules/recognize/rows.py",
-@@ -426,8 +456,8 @@
+@@ -421,13 +451,13 @@
+     },
+     {
+       "path": "backend/app/modules/recognize/validation.py",
+-      "sha256": "78101a28c1b8b9776e76ae552f157dea2d34bb4830d0f45913a1e9f50894a1c2",
+-      "bytes": 3198
++      "sha256": "2b41085e5d8a7a95eeaa64da4c33471b13be515d00a5790b31ade1a9dbcdef00",
++      "bytes": 3451
      },
      {
        "path": "backend/app/modules/reconcile/__init__.py",
@@ -63787,7 +63885,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "backend/tests/test_admin_manage.py",
        "sha256": "2a7fb1a803d22359ab199da57b4cf3fedbc51690e8d3e8c6d5f40a540e42e3a6",
-@@ -501,8 +536,8 @@
+@@ -501,8 +536,13 @@
      },
      {
        "path": "backend/tests/test_api.py",
@@ -63795,10 +63893,15 @@ index 2bc2e73..908e952 100644
 -      "bytes": 6931
 +      "sha256": "1a6c32e0017415c7042259ceefb960e4e15827d1d8e758e38bf0b6a2b49d6965",
 +      "bytes": 7104
++    },
++    {
++      "path": "backend/tests/test_app_screenshot_layout.py",
++      "sha256": "abdba6dcb54ab2f03f888347ada211962f9a86962be640789959992ca85275b1",
++      "bytes": 1657
      },
      {
        "path": "backend/tests/test_auth.py",
-@@ -511,8 +546,8 @@
+@@ -511,8 +551,8 @@
      },
      {
        "path": "backend/tests/test_branch.py",
@@ -63809,7 +63912,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "backend/tests/test_calculation.py",
-@@ -521,18 +556,28 @@
+@@ -521,18 +561,28 @@
      },
      {
        "path": "backend/tests/test_docimport.py",
@@ -63842,7 +63945,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "backend/tests/test_guard_masking.py",
-@@ -541,8 +586,23 @@
+@@ -541,8 +591,23 @@
      },
      {
        "path": "backend/tests/test_hardening.py",
@@ -63868,7 +63971,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "backend/tests/test_nonresidential.py",
-@@ -559,6 +619,11 @@
+@@ -559,6 +624,11 @@
        "sha256": "1c2c7bce656f6b2f6176ed81bf343853f404308359f8e5c46962bac157b80b1f",
        "bytes": 7774
      },
@@ -63880,7 +63983,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "backend/tests/test_published_business_faq.py",
        "sha256": "2e75c455e6891cc55c874a82de5db6a9069a06129c78831984844eb77193cc99",
-@@ -574,6 +639,11 @@
+@@ -574,6 +644,11 @@
        "sha256": "92e573d40a8bdb7adafefe546f742e096a33604095a730eb5e724edc07a224fd",
        "bytes": 2231
      },
@@ -63892,7 +63995,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "backend/tests/test_requirement_completion.py",
        "sha256": "c7a9c64a96bc90083e4e9477e0ef8c5e01dfe9842d7dd66fa36e528baac615e0",
-@@ -581,14 +651,19 @@
+@@ -581,14 +656,19 @@
      },
      {
        "path": "backend/tests/test_review_regressions.py",
@@ -63914,7 +64017,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "backend/tests/test_unified_residential.py",
        "sha256": "d0e3f5ac599b2f29f029c24f7dcb58373e0e162154f755636c02e1b0f5ee7bb5",
-@@ -596,8 +671,8 @@
+@@ -596,8 +676,8 @@
      },
      {
        "path": "deploy/.env.example",
@@ -63925,7 +64028,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "deploy/admin_networks.conf",
-@@ -614,6 +689,11 @@
+@@ -614,6 +694,11 @@
        "sha256": "7abb50d342921c7c73e5f200602c4428ce80dd6bc3b893fa1e3d1ece4956ada5",
        "bytes": 351
      },
@@ -63937,7 +64040,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "deploy/docker-compose.yml",
        "sha256": "ed40e81eca526ee9770bbf7969583cd5adf4bf24c45f440bba3cefb1065e81a2",
-@@ -651,8 +731,8 @@
+@@ -651,8 +736,8 @@
      },
      {
        "path": "eval/run_eval.py",
@@ -63948,31 +64051,31 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "eval/samples/demo_inconsistent.pdf",
-@@ -721,18 +801,18 @@
+@@ -721,18 +806,18 @@
      },
      {
        "path": "eval/samples/docs/居民电价通知（示例）.docx",
 -      "sha256": "805e730f50b9322f7240562bcf2600f9cc84cc2db1790c9c07eeb2cac282c535",
 -      "bytes": 1480
-+      "sha256": "67166e505df414271f6754d22118d4b58a7cc22546ef415a7e5e65a76b95093e",
++      "sha256": "63da1394610dcf9bbef40bd16dade77f58cdf59c522814cdd3bf381222d5284b",
 +      "bytes": 1458
      },
      {
        "path": "eval/samples/docs/居民电价通知（示例）.pdf",
 -      "sha256": "1802735b24519278b8fa5b68c427219f086413b109b080258dbb71abd3075a40",
-+      "sha256": "381cd756b0e98aa5544d420649eadd39324d8f5feba967f819349640eb171a81",
++      "sha256": "c817b56d0b006faf532e09c0f86113a42f3249a881ef6b9f0b0878991d8204de",
        "bytes": 4100
      },
      {
        "path": "eval/samples/docs/解读话术定版（示例）.docx",
 -      "sha256": "3150c8a78123aaa08834edeb5a95eac7e5fe30460ec4d7ad0e7b121bde93000c",
 -      "bytes": 1845
-+      "sha256": "171a72bc6cba39a01b15fe787056d82485e63902e3461a856f1c6e3963bbf822",
++      "sha256": "b2a4b37fe4decb9a2c9b9985e885e36bba640cb089e07346ad5d18fee0c62d85",
 +      "bytes": 1809
      },
      {
        "path": "eval/samples/nonresidential/agriculture-虚构测试账单.pdf",
-@@ -849,26 +929,6 @@
+@@ -849,26 +934,6 @@
        "sha256": "2517ee5f60222040fbdc2b2f19bb05ced16918912ec3174b115f5d2f51a640f6",
        "bytes": 7845
      },
@@ -63999,7 +64102,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "frontend/index.html",
        "sha256": "5800ff3311e2b0e5b9c2e6e698c8ebbbf6047dfdfb56359156358519459956c5",
-@@ -901,8 +961,8 @@
+@@ -901,8 +966,8 @@
      },
      {
        "path": "frontend/src/api.real.js",
@@ -64010,7 +64113,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/src/assets/fonts/MaShanZheng-OFL.txt",
-@@ -929,6 +989,11 @@
+@@ -929,10 +994,15 @@
        "sha256": "e2c3e32c0be891a4fad4e191620b752f1a467c912a3904b2aa5670e5fbcfdf91",
        "bytes": 7552
      },
@@ -64021,8 +64124,14 @@ index 2bc2e73..908e952 100644
 +    },
      {
        "path": "frontend/src/billRules.js",
-       "sha256": "c9b2195d51b5029341b6ea68ed6ce888599d158f2734fb3b37c4ee452806e42e",
-@@ -949,6 +1014,11 @@
+-      "sha256": "c9b2195d51b5029341b6ea68ed6ce888599d158f2734fb3b37c4ee452806e42e",
+-      "bytes": 8042
++      "sha256": "3fad42e070310354010b2135d18dba687882286099d5cf70e33b10ac8afa0bfe",
++      "bytes": 8512
+     },
+     {
+       "path": "frontend/src/chartReveal.js",
+@@ -949,6 +1019,11 @@
        "sha256": "73437f9707acf298c5a0c8b4e97c5cf8ddfd47c368921f88512cab9647aea2a2",
        "bytes": 3383
      },
@@ -64034,7 +64143,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "frontend/src/components/BillCheckNotice.vue",
        "sha256": "dfd7653306f1c4bc584bdfe62ccf1a86da2bf58339e7eca50b9c8951bd7d87ca",
-@@ -959,6 +1029,11 @@
+@@ -959,6 +1034,11 @@
        "sha256": "482fd872d25f39a0b5c3517b633301be48a78b5b8eb4113458a643dc327451f0",
        "bytes": 1899
      },
@@ -64046,7 +64155,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "frontend/src/components/BillGuide.vue",
        "sha256": "ce5d4ff8d468e83f3bd7c333043ac612247b04d42495350b88fd1dd44a910409",
-@@ -971,8 +1046,8 @@
+@@ -971,8 +1051,8 @@
      },
      {
        "path": "frontend/src/components/BillImage.vue",
@@ -64057,7 +64166,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/src/components/BranchPassword.vue",
-@@ -981,8 +1056,8 @@
+@@ -981,8 +1061,8 @@
      },
      {
        "path": "frontend/src/components/BranchRecordDetail.vue",
@@ -64068,7 +64177,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/src/components/BranchReport.vue",
-@@ -1001,8 +1076,8 @@
+@@ -1001,8 +1081,8 @@
      },
      {
        "path": "frontend/src/components/ChatPanel.vue",
@@ -64079,7 +64188,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/src/components/CorrectionDialog.vue",
-@@ -1031,14 +1106,24 @@
+@@ -1031,14 +1111,24 @@
      },
      {
        "path": "frontend/src/components/FeeBreakdown.vue",
@@ -64106,7 +64215,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "frontend/src/components/HomeHero.vue",
        "sha256": "b50f9c3976ca28503efbfac2868aeaa76f7247f13d692a51669d18b83f0a92c5",
-@@ -1049,11 +1134,21 @@
+@@ -1049,11 +1139,21 @@
        "sha256": "2e0aed9bede9bce49ebf3b17817a6cc0c25287ab66d03969606b994d17f52ac9",
        "bytes": 1610
      },
@@ -64128,7 +64237,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "frontend/src/components/KnowledgeHeader.vue",
        "sha256": "be0744610d12b7c0f670b5dadc04c512fe3eb99d91fbed5bde554b8cf3907ac7",
-@@ -1081,8 +1176,8 @@
+@@ -1081,8 +1181,8 @@
      },
      {
        "path": "frontend/src/components/MeterReadings.vue",
@@ -64139,7 +64248,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/src/components/MobileReview.vue",
-@@ -1141,8 +1236,8 @@
+@@ -1141,8 +1241,8 @@
      },
      {
        "path": "frontend/src/components/SupportedBillTypes.vue",
@@ -64150,7 +64259,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/src/components/Term.vue",
-@@ -1181,8 +1276,8 @@
+@@ -1181,8 +1281,8 @@
      },
      {
        "path": "frontend/src/demo/mockApi.js",
@@ -64161,7 +64270,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/src/demo/presentation.js",
-@@ -1196,14 +1291,19 @@
+@@ -1196,14 +1296,19 @@
      },
      {
        "path": "frontend/src/feeBasis.js",
@@ -64183,7 +64292,7 @@ index 2bc2e73..908e952 100644
      {
        "path": "frontend/src/main.js",
        "sha256": "20182eff6152ca49a6895c8dffecbda1d1d6d06808ee988bad8855c9825c31eb",
-@@ -1211,8 +1311,8 @@
+@@ -1211,8 +1316,8 @@
      },
      {
        "path": "frontend/src/resident.css",
@@ -64194,7 +64303,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/src/responsive.js",
-@@ -1256,8 +1356,8 @@
+@@ -1256,8 +1361,8 @@
      },
      {
        "path": "frontend/src/views/BillView.vue",
@@ -64205,7 +64314,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/src/views/LoginView.vue",
-@@ -1296,8 +1396,8 @@
+@@ -1296,8 +1401,8 @@
      },
      {
        "path": "frontend/src/views/admin/AdminIssuesView.vue",
@@ -64216,7 +64325,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/src/views/admin/AdminLayout.vue",
-@@ -1326,8 +1426,8 @@
+@@ -1326,8 +1431,8 @@
      },
      {
        "path": "frontend/src/views/staff/StaffWorkbench.vue",
@@ -64227,7 +64336,7 @@ index 2bc2e73..908e952 100644
      },
      {
        "path": "frontend/vite.config.js",
-@@ -1341,8 +1441,8 @@
+@@ -1341,8 +1446,8 @@
      },
      {
        "path": "scripts/export_handoff.py",
@@ -64768,10 +64877,10 @@ index 7bc4b4d..c04565a 100644
  
  ### 12.3 正式开发和上线还需业务方移交的材料
 diff --git "a/docs/\345\233\236\345\275\222\351\252\214\350\257\201\346\221\230\350\246\201.txt" "b/docs/\345\233\236\345\275\222\351\252\214\350\257\201\346\221\230\350\246\201.txt"
-index c8198ae..28c0121 100644
+index c8198ae..f99564a 100644
 --- "a/docs/\345\233\236\345\275\222\351\252\214\350\257\201\346\221\230\350\246\201.txt"
 +++ "b/docs/\345\233\236\345\275\222\351\252\214\350\257\201\346\221\230\350\246\201.txt"
-@@ -21,3 +21,32 @@
+@@ -21,3 +21,35 @@
  缺失明细的正式逻辑：保留峰、谷明细位置，缺少单价等条件时显示待补全，本期电费及应缴试算暂不输出旧金额，也不按旧电费计算新的平均电价；原件金额单独保留供对照。
  回归：居民/营业厅 × 桌面/平板 × 图片/PDF共8条流程，逐条验证首次峰段修改、谷段再次修改、两条公式与金额保留、总电量、平均电价、汇总、首次解读、问答及恢复原值。280×0.5583=156.32，332×0.3583=118.96，合计275.28，抵扣20后255.28，电量612度，平均电价0.4498。8条流程通过。
  后端25项针对性检查通过，包含独立数据库会话间连续修正与原始字段保留。前端十进制/图片样例检查通过；正式包在桌面、平板的缺少峰段场景中验证占位、原件金额和旧试算隐藏均通过。正式及3个演示构建通过。本次未运行真实OCR或外部模型。
@@ -64804,6 +64913,9 @@ index c8198ae..28c0121 100644
 +
 +2026年12月9日 电量怎么来的照录完整示数表、其他账单信息去重、移除交费截止日期
 +“电量怎么来的”按原件示数表照录全部列（示数类型、上期示数、本期示数、倍率、抄见电量、变损、线损、加减、计费电量），倍率为1、加减为0也照列；新增 readings.py，农业、工商业（含定比、多受电点、分时段抄表）、充电桩、分布式发电（含绿电）均能取到示数表。本地真实样本10组打印版与线上版逐行一致，示数差×倍率与抄见电量相符。“其他账单信息”只列上方未展示的项目，居民账单（如低保户）不再重复阶梯档位和年度上限，工商业不再重复功率因数。概览移除“交费截止日期”。手机端示数表列多时可横向滑动，平板端一屏显示完整。后端212 passed，80 skipped；本地真实样本69项通过；正式及3个演示构建通过；浏览器检查电脑、平板、手机无横向溢出、无页面报错（虚构账单）。
++
++2026年12月9日 账期连字符、名称带单位括号（网上国网 App 截图）
++网上国网 App 账单截图的账期写作“2026/07/01-2026/07/31”（连字符而非“至”），原先被判为格式不符、标“待核对”，点“一致”也提示须用“至”分隔；现在后端校验、前端校验与账期所属月份均接受“至/到/~/～/—/–/-”分隔的起止日期，并统一保存为“X年X月X日至X年X月X日”，起止颠倒仍拒绝。名称后带单位括号的写法（“本期电量（千瓦时）735”“本期电费（元）362”）也能识别，括号内仅接受元、度、千瓦时、kW·h 等单位。新增 test_app_screenshot_layout.py（虚构数字）。后端220 passed，80 skipped；本地真实样本69项通过；正式及3个演示构建通过；前端计费回归脚本通过。
 diff --git "a/docs/\345\271\263\346\235\277\347\253\226\345\261\217\351\242\204\350\247\210/\344\270\212\344\274\240\351\241\265-\351\223\272\346\273\241\347\253\226\345\261\217.png" "b/docs/\345\271\263\346\235\277\347\253\226\345\261\217\351\242\204\350\247\210/\344\270\212\344\274\240\351\241\265-\351\223\272\346\273\241\347\253\226\345\261\217.png"
 deleted file mode 100644
 index 0d3f23d18130d9342ce1fd693b85f1d606566347..0000000000000000000000000000000000000000
@@ -136970,6 +137082,51 @@ index 0000000..a7c3c04
 +  }
 +  return category || null
 +}
+diff --git a/frontend/src/billRules.js b/frontend/src/billRules.js
+index 61540bd..f429e0f 100644
+--- a/frontend/src/billRules.js
++++ b/frontend/src/billRules.js
+@@ -2,16 +2,23 @@ import { lineKind } from './billCalculation.js'
+ // 与后端字段边界和六项费用关系保持一致；独立模块用于演示与回归检查。
+ export const GOOD = ['confirmed', 'user_confirmed']
+ export const NOTICE_VERSION = '2026-11-20-purpose'
++// 起止日期之间可能是“至”，也可能是连字符（网上国网 App：2026/07/01-2026/07/31）
++const DATE = String.raw`\d{4}\s*[年/.\-]\s*\d{1,2}\s*[月/.\-]\s*\d{1,2}\s*日?`
++const RANGE = new RegExp(String.raw`^(${DATE})\s*(?:至|到|~|～|—|–|−|-)\s*(${DATE})$`)
++export function splitRange(text) {
++  const m = String(text || '').trim().match(RANGE)
++  return m ? [m[1], m[2]] : null
++}
+ export function parseDate(text) {
+-  const m = String(text || '').match(/^(\d{4})[年/.-](\d{1,2})[月/.-](\d{1,2})日?$/)
++  const m = String(text || '').replace(/\s+/g, '').match(/^(\d{4})[年/.-](\d{1,2})[月/.-](\d{1,2})日?$/)
+   if (!m) return null
+   const [y, mo, d] = m.slice(1).map(Number)
+   const date = new Date(y, mo - 1, d)
+   return date.getFullYear() === y && date.getMonth() === mo - 1 && date.getDate() === d ? { y, mo, d, date } : null
+ }
+ export function monthKey(text) {
+-  const parts = String(text || '').split(/至|~|～|—/)
+-  const last = parts.at(-1).trim()
++  const range = splitRange(text)
++  const last = (range ? range[1] : String(text || '').split(/至|~|～|—/).at(-1)).trim()
+   const m = last.match(/^(\d{4})[年/.-](\d{1,2})(?:月|$|[/.\-])/)
+   return m && +m[2] >= 1 && +m[2] <= 12 ? `${m[1]}-${m[2].padStart(2, '0')}` : ''
+ }
+@@ -30,11 +37,11 @@ export function validateValue(key, raw) {
+   if (key === 'period') {
+     const m = v.match(/^(\d{4})[年/.-](\d{1,2})月?$/)
+     if (m && +m[1] >= 1 && +m[2] >= 1 && +m[2] <= 12) return `${+m[1]}年${+m[2]}月`
+-    const dates = v.split(/至|~|～|—/).map((t) => parseDate(t.trim()))
++    const dates = (splitRange(v) || []).map((t) => parseDate(t.trim()))
+     if (dates.length === 2 && dates.every(Boolean) && dates[0].date <= dates[1].date)
+       return dates.map((d) => `${d.y}年${d.mo}月${d.d}日`).join('至')
+     if (parseDate(v)) return validateValue('due_date', v)
+-    throw new Error('请输入有效账期，如 2026年10月，或用“至”分隔的完整起止日期')
++    throw new Error('请输入有效账期，如 2026年10月，或完整起止日期（如 2026-07-01至2026-07-31）')
+   }
+   const text = v.replaceAll(',', '')
+   if (!/^-?\d+(\.\d+)?$/.test(text) || !Number.isFinite(Number(text)) || Math.abs(Number(text)) > 1e9) throw new Error('请输入范围内的普通数字')
 diff --git a/frontend/src/components/BillBasics.vue b/frontend/src/components/BillBasics.vue
 new file mode 100644
 index 0000000..6bdee28
@@ -140939,11 +141096,11 @@ index b1cb999..0000000
 - const maskedAccount=computed(()=>{const v=String(fieldMap.value.account_no?.value || '');return v.includes('*')?v:v.length>6?v.slice(0,2)+'*'.repeat(Math.max(2,v.length-6))+v.slice(-4):v?'****':''})
 - const usageItems=computed(()=>(bill.value?.first_reading?.sections?.find(x=>x.group==='电量')?.items || []).filter(i=>!i.key.startsWith('line.') && !i.derived))
 diff --git "a/\351\241\271\347\233\256\345\274\200\345\217\221\350\257\264\346\230\216V1.0.docx" "b/\351\241\271\347\233\256\345\274\200\345\217\221\350\257\264\346\230\216V1.0.docx"
-index dc1f9ebce56887920720fa6e17f54924e8d716e3..d888618a02b8aa53884330d40b368c0caee85a25 100644
+index dc1f9ebce56887920720fa6e17f54924e8d716e3..da9130e3545aad117b406ca5f3f66692c589f206 100644
 GIT binary patch
 literal 77721
 zcmagFRa9L~&@GBXfZ(!mcZcBa1cJM>ad(2dySsaEcXti$?(Xg!^4;^FanF6ZFSW;5
-zqgSu)>e<~@bJmuV0*62Y0Re#l8NvwFX6fO8%mxJkk%R^TLH&BFDQsiyXk_iEtK@2H
+zqgSu)>e<~@bJmuV0*62Y0Re#lp~no>X6fO8%mxJkk%R^TLH&BFDQsiyXk_iEtK@2H
 z<e*LOVrAKoC@s4xfE0B3j-JH8N9Zn$h+ev5OKD3Ri!D->e$S!4#Blx#?D=t=D^z(}
 zE*OeFHY4@X6W@Decg)11mQ`eKV}8Jum73XhlzoNnWXJlqq7E8XoMYsV4MA;7knpjQ
 z<ZDY*5EcaP@>??bCwhodGPTe|#4VSZ7gMrppjHUse7=^?6Bo88>L@puI9Xwo2Xm*N
@@ -141758,7 +141915,7 @@ z3TJT9XZuUiYca~1n=8V4U(Ee|dz+n+y06ds*b%<|XPLusvc$txlC(N^H3#BmK-Bzf
 z%((h$^&8BZ$F{2op4-}=o)d>hS1x&GxGAWtAightj_x1lryt`vyj!kowO(8OJfABg
 zqTaqIkqI!*-UpV$3qvqO>4-^QJx<&zqBSJGE)n@B#f6~W-Scw91$RQ@HL>VF9`!%&
 zao#0km)~CO?RyZHaKS<xBLm73rxe55H*_VZZNhS!b-w6c|HN1S+9$qI!oTU}CZI~V
-zozP1;wHd(h!Jr`h1soj&1Oysn7&Ahb7)DA(5EKMN8Uh3a57_Ev=V;8J?`UG}#9(Y^
+zozP1;wHd(h!Jr`h1soj&1Oys{9xFnZ7)DA(5EKMN8Uh3a57_Ev=V;8J?`UG}#9(Y^
 z<YHrD>rC%%V@?0JrRpb>d_N;{h?}q2PjWN|?c8sr7FdF(uwuX3rnqXued2u}UalN0
 zk{}y3;0dm>E<5Fq63wC*HpmDKvV@h5`@Q4H4ZxGfRKy<ZJUcQ?BS>wfHgf|=)&j>d
 z@1j=FSTo-M6{=^bc7{6fi=r3!MsoAHt>d*2dpxLBhx^jnwaHO#dZ4%nkVdAj1SfAP
@@ -142378,7 +142535,7 @@ z3!Af~%+{iBZN77dK|Q{o`x_FbIDNf6lt3Fa*FGzx-FnC8RY_a28g3&$=E6z+w<hZk
 zNPYb_i;A=TcNTZE1M=KP=28v)Er8`!?Kg8kp;hljyWPqUBCF@at8ec_9}Y))jeZgf
 z_<X+dTHAN}=6APp^<WjiAF#er)oF11@Imw`--DwIB}v5EU;#ReCWOjI7q6FB<6Zp8
 zrmIJ96z;x3dDw?>y~G5Q#cFTgt2l(4Z*EjS`Xo!!u&geX1XUC?7+dRmmYy^$ph9VW
-z2%_#2JMvRmh1@uA%cHtiqZI|g5?bfJ`@e@Lu87MXa0*KZNNlLT;wkWeLEK0Ku5Nyq
+z2%_#2JMvRmh1@uA%cHtiqZI|g5?bfJ`@e@Lu87MXa0*KZNNlLT;wkU|R=h|9u5Nyq
 z9I#0v5BIm73jX2OClGuM0ML^JM-MC<-Hl#(J6pIJ{H4x6C-A0K5W5E7x(e1bkbXh`
 zJ_JHcfGPeq3V+#x&w>8xcH#5jTR6bh!(Y+d|9%1?PQg_Fu03W>uD?PT&*2w9Al?BO
 zZV&ypcJmv41-|kx+{D@W|NU!f$|-c89B?C?!#{gCI=CTzX-Z%U4+pU9{|`=qApc4X
@@ -142386,7 +142543,7 @@ z{BQ;EYDxUxCxg#{5Y0vZ!2g!~e@XstE95;uQgpL{BV3v=0JJ}txJv$Ea&z~#xA+y`
 ze%=PpGm!ol9|%FQ@CW!=KGNqr&jahfc@j_{{%#Go|B1Rihd+<h{e}l(`~!a$w|ma;
 zJaYA$p%(KWhCkw1&+*U048QSGIRD_E2OXYMJa^dqrVt^9_<!!3=LF9^Bfkl7N&c7M
 z|M^Ltb3J!9{N_R<{a>y>T@TM$p4;ZXS!l`rX_Y@L_2>BK2E=cCH|4)?<zI8+Ir_Oa
-k`5S#k4e@(`{;6B4D!_oPmA_mGn1CGcINo9ek21i20N)mLQ~&?~
+k`5S#k4e@(`{;6B4D!_oPmA_mGn1CGcINo9ek21i20KIKq^Z)<=
 
 literal 73897
 zcmY(qV|1i#&@CLB6PuG{Vq;>PGqG*6W81bS6HL-EC$??dwv(^tdCz;+cm7oOy18m!
