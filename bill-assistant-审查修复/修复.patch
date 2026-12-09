@@ -64816,7 +64816,7 @@ index 0ef7ed0..fc38a43 100644
                  },
                  "type": "array"
 diff --git "a/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\346\272\220\347\240\201\346\226\207\344\273\266\346\214\207\347\272\271.json" "b/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\346\272\220\347\240\201\346\226\207\344\273\266\346\214\207\347\272\271.json"
-index 2bc2e73..60214a5 100644
+index 2bc2e73..7d1ec7e 100644
 --- "a/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\346\272\220\347\240\201\346\226\207\344\273\266\346\214\207\347\272\271.json"
 +++ "b/docs/\345\210\235\347\211\210\345\274\200\345\217\221\344\272\244\346\216\245/\346\272\220\347\240\201\346\226\207\344\273\266\346\214\207\347\272\271.json"
 @@ -1,13 +1,13 @@
@@ -65398,20 +65398,20 @@ index 2bc2e73..60214a5 100644
        "path": "eval/samples/docs/居民电价通知（示例）.docx",
 -      "sha256": "805e730f50b9322f7240562bcf2600f9cc84cc2db1790c9c07eeb2cac282c535",
 -      "bytes": 1480
-+      "sha256": "814a738d794ae0134003aa4805a9191170fb5a82b62399cf207a3c831e8c14b9",
++      "sha256": "1ec9145e9b9efb1e13949a7c0db3a55eef37200e4075c5444119f98d029fe004",
 +      "bytes": 1458
      },
      {
        "path": "eval/samples/docs/居民电价通知（示例）.pdf",
 -      "sha256": "1802735b24519278b8fa5b68c427219f086413b109b080258dbb71abd3075a40",
-+      "sha256": "17eaddff0fb35dc19b4dced91920a2f87e5f01d3bde1e059a4d5a7c19682ba38",
++      "sha256": "5c29bab00ab7bb7a8daffdf38bbfff728af6807373f98eef80cadb69980402af",
        "bytes": 4100
      },
      {
        "path": "eval/samples/docs/解读话术定版（示例）.docx",
 -      "sha256": "3150c8a78123aaa08834edeb5a95eac7e5fe30460ec4d7ad0e7b121bde93000c",
 -      "bytes": 1845
-+      "sha256": "d00e7d8548dd40b2275cb997e9d569d23d3a2e864460ff28f468483e5ab8777d",
++      "sha256": "04d3f68629e7ff9ef59b6a2127149614cfaea7fd589965d9e5f0a82d05eb5381",
 +      "bytes": 1809
      },
      {
@@ -65486,10 +65486,13 @@ index 2bc2e73..60214a5 100644
      },
      {
        "path": "frontend/e2e/upload_mobile_text.cjs",
-@@ -849,26 +969,6 @@
-       "sha256": "2517ee5f60222040fbdc2b2f19bb05ced16918912ec3174b115f5d2f51a640f6",
-       "bytes": 7845
+@@ -846,28 +966,8 @@
      },
+     {
+       "path": "frontend/e2e/workspace_layout.cjs",
+-      "sha256": "2517ee5f60222040fbdc2b2f19bb05ced16918912ec3174b115f5d2f51a640f6",
+-      "bytes": 7845
+-    },
 -    {
 -      "path": "frontend/e2e/历史脚本_仅供参考/README.md",
 -      "sha256": "4c87e282c5b0a6d5e21b9ec4f3f094a6a4cb18209ebaa65f3de3bd5fd954eedc",
@@ -65509,10 +65512,11 @@ index 2bc2e73..60214a5 100644
 -      "path": "frontend/e2e/历史脚本_仅供参考/layout_merge_smoke.py.legacy",
 -      "sha256": "27b912d1123b46dbd4084d9fd8193313217b68c1ef3598c7bb689910abb082b3",
 -      "bytes": 3179
--    },
++      "sha256": "5f6a6f7c62052a4956124d561f01ef8304ae712d65d4811f19d0a96690c4bce1",
++      "bytes": 8610
+     },
      {
        "path": "frontend/index.html",
-       "sha256": "5800ff3311e2b0e5b9c2e6e698c8ebbbf6047dfdfb56359156358519459956c5",
 @@ -901,8 +1001,8 @@
      },
      {
@@ -66375,10 +66379,10 @@ index 7bc4b4d..800fd8f 100644
  
  ### 12.3 正式开发和上线还需业务方移交的材料
 diff --git "a/docs/\345\233\236\345\275\222\351\252\214\350\257\201\346\221\230\350\246\201.txt" "b/docs/\345\233\236\345\275\222\351\252\214\350\257\201\346\221\230\350\246\201.txt"
-index c8198ae..86fdcfa 100644
+index c8198ae..cebb5a7 100644
 --- "a/docs/\345\233\236\345\275\222\351\252\214\350\257\201\346\221\230\350\246\201.txt"
 +++ "b/docs/\345\233\236\345\275\222\351\252\214\350\257\201\346\221\230\350\246\201.txt"
-@@ -21,3 +21,80 @@
+@@ -21,3 +21,83 @@
  缺失明细的正式逻辑：保留峰、谷明细位置，缺少单价等条件时显示待补全，本期电费及应缴试算暂不输出旧金额，也不按旧电费计算新的平均电价；原件金额单独保留供对照。
  回归：居民/营业厅 × 桌面/平板 × 图片/PDF共8条流程，逐条验证首次峰段修改、谷段再次修改、两条公式与金额保留、总电量、平均电价、汇总、首次解读、问答及恢复原值。280×0.5583=156.32，332×0.3583=118.96，合计275.28，抵扣20后255.28，电量612度，平均电价0.4498。8条流程通过。
  后端25项针对性检查通过，包含独立数据库会话间连续修正与原始字段保留。前端十进制/图片样例检查通过；正式包在桌面、平板的缺少峰段场景中验证占位、原件金额和旧试算隐藏均通过。正式及3个演示构建通过。本次未运行真实OCR或外部模型。
@@ -66459,6 +66463,9 @@ index c8198ae..86fdcfa 100644
 +
 +2026年12月9日 累计电量改折线图；合计行统一样式；“计费明细”改名“本期电费明细”
 +①分布式发电、光伏账单首次解读的累计电量逐月图由横条改为折线图，与原件一致：每月一个点并标数值，波谷数值标在点下方，本月实心大点；数据来源与两项核对不变。②各类账单“本期电费明细”最后的合计行（居民本期电费或账单应缴、非居民本期电费、发电本期结算金额）统一为同一字体、字号（.fee-total），金额带千分位。③去掉内层“电费怎么算出来的”标题；外层“计费明细”改名“本期电费明细”，与“本期电量明细”同一标题样式，手机端也显示标题并可收起（不再强制展开）。后端235 passed，87 skipped；前端计费回归脚本通过；正式及3个演示构建通过；虚构数据电脑、手机截图检查，无横向溢出、无页面报错。workspace_layout.cjs 在手机切换一步等待“问一问”浮动按钮超时，改动前版本同样超时，与本次改动无关。
++
++2026年12月9日 修复布局测试 workspace_layout.cjs 手机切换一步超时
++原因不在页面：手机端概览的“看解读 · 问一问”按钮在屏内时，浮动按钮按设计隐藏；测试回到页顶后直接点浮动按钮，所以一直等不到。演示账单在手机上较短，滚过概览后页内“还有疑问？问问我”已进入屏幕，同样不显示浮动按钮，任何滚动位置都不会出现。测试改为：页顶时断言浮动按钮不显示；在“问问我”之前临时插入一段长内容，滚过概览后断言浮动按钮出现、可打开并收起问答，最后移除临时内容。页面代码未改动。居民端、营业厅端两轮均通过。
 diff --git "a/docs/\345\271\263\346\235\277\347\253\226\345\261\217\351\242\204\350\247\210/\344\270\212\344\274\240\351\241\265-\351\223\272\346\273\241\347\253\226\345\261\217.png" "b/docs/\345\271\263\346\235\277\347\253\226\345\261\217\351\242\204\350\247\210/\344\270\212\344\274\240\351\241\265-\351\223\272\346\273\241\347\253\226\345\261\217.png"
 deleted file mode 100644
 index 0d3f23d18130d9342ce1fd693b85f1d606566347..0000000000000000000000000000000000000000
@@ -138492,6 +138499,23 @@ index 15a568b..3316473 100644
                  if await summary.count():
                      await summary.first.click()
                  await page.wait_for_timeout(700)
+diff --git a/frontend/e2e/workspace_layout.cjs b/frontend/e2e/workspace_layout.cjs
+index 4b62051..4c89a73 100644
+--- a/frontend/e2e/workspace_layout.cjs
++++ b/frontend/e2e/workspace_layout.cjs
+@@ -39,7 +39,11 @@ const path = require('path');
+   if(process.env.WORKSPACE_SCREENSHOT_DIR){await page.waitForTimeout(150);await page.screenshot({path:path.join(process.env.WORKSPACE_SCREENSHOT_DIR,`${role}-long-chat.png`)});}
+   await page.locator('[data-long-bill-fixture]').evaluate(e=>e.remove());await page.evaluate(()=>window.scrollTo(0,0));
+   await page.setViewportSize({width:390,height:844});await page.waitForTimeout(150);assert.equal(await page.locator('[data-contained]').count(),0,'手机应退出固定双栏');assert.equal(await page.evaluate(()=>document.documentElement.classList.contains('bill-workspace-locked')),false,'退出双栏应释放整页滚动');
+-  await page.locator('.mobile-ask-pill').click();await page.locator('.mobile-chat-open').waitFor();await page.getByRole('button',{name:'收起',exact:true}).click();
++  // 概览“看解读 · 问一问”在屏内时浮动按钮隐藏；页面足够长、概览与页内“问问我”都不在屏内时浮动按钮出现
++  await page.locator('.bill-overview-actions .mobile-read-btn').waitFor();assert.equal(await page.locator('.mobile-ask-pill').count(),0,'概览按钮在屏内时不应显示浮动按钮');
++  await page.locator('.mobile-ask-entry').evaluate(e=>{const s=document.createElement('section');s.dataset.longMobileFixture='';s.className='resident-card';s.style.height='1600px';e.before(s)});
++  await page.evaluate(()=>{const r=document.querySelector('.bill-overview-actions').getBoundingClientRect();window.scrollTo(0,scrollY+r.bottom+200)});
++  await page.locator('.mobile-ask-pill').click();await page.locator('.mobile-chat-open').waitFor();await page.getByRole('button',{name:'收起',exact:true}).click();await page.locator('[data-long-mobile-fixture]').evaluate(e=>e.remove());
+   assert.deepEqual(errors,[]);await context.close();console.log(role+': 左栏整页滚动、右栏粘性、长明细、矮屏回退、消息跟随、回看历史、键盘及手机切换检查通过');
+  }}finally{await browser.close()}
+ })().catch(e=>{console.error(e);process.exit(1)});
 diff --git "a/frontend/e2e/\345\216\206\345\217\262\350\204\232\346\234\254_\344\273\205\344\276\233\345\217\202\350\200\203/README.md" "b/frontend/e2e/\345\216\206\345\217\262\350\204\232\346\234\254_\344\273\205\344\276\233\345\217\202\350\200\203/README.md"
 deleted file mode 100644
 index 843cd1c..0000000
@@ -143598,11 +143622,11 @@ index b1cb999..0000000
 - const maskedAccount=computed(()=>{const v=String(fieldMap.value.account_no?.value || '');return v.includes('*')?v:v.length>6?v.slice(0,2)+'*'.repeat(Math.max(2,v.length-6))+v.slice(-4):v?'****':''})
 - const usageItems=computed(()=>(bill.value?.first_reading?.sections?.find(x=>x.group==='电量')?.items || []).filter(i=>!i.key.startsWith('line.') && !i.derived))
 diff --git "a/\351\241\271\347\233\256\345\274\200\345\217\221\350\257\264\346\230\216V1.0.docx" "b/\351\241\271\347\233\256\345\274\200\345\217\221\350\257\264\346\230\216V1.0.docx"
-index dc1f9ebce56887920720fa6e17f54924e8d716e3..62aa9fc502424b5a1e5336fdff488b22ee61f9f1 100644
+index dc1f9ebce56887920720fa6e17f54924e8d716e3..ef50a8b363ce1a80198fdba7390146987f3f5cb2 100644
 GIT binary patch
 literal 81230
 zcmZ6yb8s(R&@CL>{Kd9yJ12H>V%s)OY~#eXZQHhOJ2_vTx4v6--}}#=s;QZtJw3g9
-zcdxZZ;TI?v8W0c=6p)fwxDHDnCwLAp5Rfz^5D@Cm+20~|w$3KD&Uz{y_9jj`^zJs+
+zcdxZZ;TI?v8W0c=6ws$wxDHDnCwLAp5Rfz^5D@Cm+20~|w$3KD&Uz{y_9jj`^zJs+
 zP06zI8-hq7H(%%}4E%&%B8cea`}UOfwDH)YHGiKtHCGv~WI*0tCb`2^=M+LA=;Jff
 zUwrWW#ttUTtm@fB7q^#&JlLq2?Z-LR>CX3UU6pmwuo9f3S+|9BtbrmY#!~OBQGr+x
 zcq$*r6kqAV%E>gslM#2_=iklA?hLfU2$u@9{a?AUeNe}FKqSbDV!WBV1J$bGOjc$-
@@ -144486,7 +144510,7 @@ zY-7S_>FH>=f^sdKxjJc&(0dtLn8?+A-&L3r<MN*GNoCUQc5m{y#?t*R$)w-D?)svz
 zJS|Xz{oa~+>1CVSQ8MR4pk=>xc6@dDmN@Zbp|E7|x&Kx^@wnl2we@N@B{fKm&6p_L
 zdo)38@ZRbH7G4}>jO;!wetSH&S0Y0r#|4eJ{TAZtio5Zo?du~9+wgT;689|W`~B$b
 z<5O@=&khb_{2Onvtza0En+G3@K+8qo=JmZxzlwh6ItJ&Z;H&%6+C#WtFXadFhJa7*
-zr=6k<I0Oa=2nY;_vUr3ZDXg@rFenI!3?v8$0kGB0&e4>~z|rid6O*Z(iOVlDTW3c1
+zr=6k<I0Oa=2nY<wyLf~iDXg@rFenI!3?v8$0kGB0&e4>~z|rid6O*Z(iOVlDTW3c1
 zUq2cDwNxdsC=4*8gt+;NCsCq1=;Se!T44*H!im?mPxI7;`^5V|zFs+4B||l7A`o3=
 zUv?=RC0ax=ZBP&!W{awr4tW2jG=xYQR~3J(_w39vk07^|-pmUiTML}Px{F#tXU}?%
 zu24HevoqF>U;KVSXd*wK*EUfHxyOfAb+|91Q<oCurVomb2xVgaMs)I?YEe%gHP1Lv
@@ -145106,7 +145130,7 @@ z9|raLyd7*#oZ<HI@=!V2qQCZDqv(Bhd|s2hEwAY|_H{mt!f$)J>43t=_j5^Uj^FOm
 zmmL3mx3T%O=YEzel{K9=^DDyZUhnL`RL6;~pO3D;x)r-W9P2m!P6qORd*!*Y@BG2{
 zcJ1ok+F#IrbE~G?=*NAW*kgeQR}V(AsEyGg{A>CUT5kiwetylsgp<#%9{rI7`$m<o
 z<0hXaC7LePdih+%quhLOqy0J{Ri2J(eW@a(s-(%%-qg4JsA&loO8->|xKHLJNNXK(
-z1KCjoy4PZs1R;{x<OTlE!y`}lWgm12OBh%@xS#bDWPpZDgb`1#AVMxQq)|lrD^7*}
+z1KCjoy4PZs1R;{x<OTlE!y`}lWgm12OBh%@xS#bDWWb$Fgb`1#AVMxQq)|lrD^7*}
 z;nynw`W*o9ObS{(uyk@a*7AZ_x*7d+=l=xoVo(ylhMu|(^)%3aiT-s6fSH0q{1p`b
 ziUt1^^wY2pTY#Rz1&tnlR&)RJ3V=C<Lj5!Lm^-`vDqZ|3ezCGbcmNf5fd9+8`B(f3
 z`prM$rVz;g(z<^8_%lZp01%IZ@<-!XP(%Fkl%NnEj!^FZOPm@-QA-@!xDs@<B>PXx
@@ -145114,7 +145138,7 @@ z(9ZxEr^dg<|6=~%Apg?}`S-BYy&TXAmo@?b^EafuroWNg+`Swuf7Q4Dw85V%kp4$L
 z0A_yYH{n0lBmEQS&%*k@IC7*ge_6xrzp8G3ivL-u`&XQg@^A4!>UMu3{8_pB7r~n9
 zZ-n3KSbxg@S!VcG{s+z9@_!Z`{)G55Ve>D<IWx@vO5gkm@MmV^Uw|=|{|5M9d6GY|
 z{!BLfi#5Rd-&nt=9{xo6GdBMhWrgi;tNa$J|0(}x0P(N<3(kM8%0J=6pVEJNlmAMW
-ha>M-lfd1}Vswp8rqm`ej1ROvv^f^u!gg#|}{{xn<6f^(;
+ha>M-lfd1}Vswp8rqm`ej1ROvv^f^u!gg#|}{{vZTEF1s;
 
 literal 73897
 zcmY(qV|1i#&@CLB6PuG{Vq;>PGqG*6W81bS6HL-EC$??dwv(^tdCz;+cm7oOy18m!
